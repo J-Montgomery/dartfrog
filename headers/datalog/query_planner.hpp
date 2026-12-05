@@ -442,14 +442,12 @@ struct QueryPlanner {
             if (b.empty())
                 return;
             constexpr size_t headArity = atom_traits<HeadAt<H>>::Arity;
-            constexpr auto headPositions = project<headArity>(
-                QueryPlanner::VarPositions,
-                atom_traits<HeadAt<H>>::VarIdsValue);
+            constexpr auto headIds = atom_traits<HeadAt<H>>::VarIdsValue;
 
             using ResultTuple = std::array<V, headArity>;
             using ResultRelation = df::Relation<ResultTuple>;
 
-            if constexpr (is_identity_prefix(headPositions)) {
+            if constexpr (is_identity_prefix(headIds)) {
                 b.erase(std::unique(b.begin(), b.end()), b.end());
                 self->template head_pred<H>()->insert(
                     ResultRelation::from_sorted_unique_vec(std::move(b)));
@@ -465,11 +463,9 @@ struct QueryPlanner {
         void operator()(const std::array<V, NumVars> &row) const {
             for_indices<NumHeads>([&]<size_t H>() {
                 constexpr size_t ha = atom_traits<HeadAt<H>>::Arity;
-                constexpr auto hpos = project<ha>(
-                    QueryPlanner::VarPositions,
-                    atom_traits<HeadAt<H>>::VarIdsValue);
+                constexpr auto headIds = atom_traits<HeadAt<H>>::VarIdsValue;
                 auto &b = std::get<H>(*batches);
-                b.push_back(project<ha>(row, hpos));
+                b.push_back(project<ha>(row, headIds));
                 if (b.size() >= FlushRows)
                     flush<H>();
             });
@@ -671,7 +667,7 @@ struct QueryPlanner {
                 make_query_iter<S, Is>(std::get<Is>(spans))...);
         }(std::make_index_sequence<NumAtoms>{});
 
-        lftj::triejoin<V, NumVars, atom_var_table()>(
+        lftj::triejoin<V, NumVars, atom_var_table(), VarOrder>(
             iters, emit, make_filter_test());
     }
 
@@ -715,18 +711,18 @@ struct QueryPlanner {
             constexpr auto ids = filter_traits<Filt>::VarIds;
             return [&]<size_t... Is>(std::index_sequence<Is...>) {
                 return std::get<F>(filters).func(
-                    tuple[VarPositions[ids[Is]]]...);
+                    tuple[ids[Is]]...);
             }(std::make_index_sequence<ids.size()>{});
         } else if constexpr (IsNegated<Filt>::value) {
             constexpr auto ids = filter_traits<Filt>::VarIds;
             std::array<V, ids.size()> key;
             for (size_t i = 0; i < ids.size(); i++)
-                key[i] = tuple[VarPositions[ids[i]]];
+                key[i] = tuple[ids[i]];
             return !std::get<F>(filters).pred->stable_contains(key);
         } else if constexpr (IsMemberV<Filt> || IsNonMemberV<Filt>) {
             constexpr auto ids = filter_traits<Filt>::VarIds;
             const auto &filt = std::get<F>(filters);
-            const V &value = tuple[VarPositions[ids[0]]];
+            const V &value = tuple[ids[0]];
             bool found = false;
             for (const auto &candidate : filt.values) {
                 if (value == static_cast<V>(candidate)) {
@@ -739,11 +735,11 @@ struct QueryPlanner {
             constexpr auto ids = filter_traits<Filt>::VarIds;
             if constexpr (ids.size() == 2) {
                 return cmp_apply<filter_traits<Filt>::Operation>(
-                    tuple[VarPositions[ids[0]]],
-                    tuple[VarPositions[ids[1]]]);
+                    tuple[ids[0]],
+                    tuple[ids[1]]);
             } else {
                 return cmp_apply<filter_traits<Filt>::Operation>(
-                    tuple[VarPositions[ids[0]]],
+                    tuple[ids[0]],
                     static_cast<V>(std::get<F>(filters).b));
             }
         }
@@ -765,11 +761,10 @@ struct QueryPlanner {
     void collect_agg_row(const std::array<V, NumVars> &tuple,
                              Groups &groups) const {
         constexpr size_t numGroups = Aggregate::GroupVarIds.size();
-        constexpr auto varPositions = VarPositions;
 
         typename Groups::key_type key{};
         for (size_t i = 0; i < numGroups; i++)
-            key[i] = tuple[varPositions[Aggregate::GroupVarIds[i]]];
+            key[i] = tuple[Aggregate::GroupVarIds[i]];
 
         auto [group, inserted] = groups.try_emplace(std::move(key));
         (void)inserted;
@@ -778,10 +773,10 @@ struct QueryPlanner {
             // index independentl from the join binding order.
             std::array<V, NumVars> row{};
             for (size_t id = 0; id < NumVars; id++)
-                row[id] = tuple[varPositions[id]];
+                row[id] = tuple[id];
             group->second.push_back(std::move(row));
         } else {
-            group->second.push_back(tuple[varPositions[Aggregate::ValueVarId]]);
+            group->second.push_back(tuple[Aggregate::ValueVarId]);
         }
     }
 
