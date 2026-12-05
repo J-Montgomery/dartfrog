@@ -29,9 +29,7 @@ target_sources(dartfrog
             headers/dartfrog/variable.hpp
             headers/datalog.hpp
             headers/datalog/executor.hpp
-            headers/datalog/lftj.hpp
             headers/datalog/predicate.hpp
-            headers/datalog/query_planner.hpp
             headers/datalog/var.hpp
 )
 target_include_directories(dartfrog INTERFACE

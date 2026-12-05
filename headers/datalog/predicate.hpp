@@ -2,162 +2,911 @@
 
 #include <algorithm>
 #include <array>
-#include <concepts>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <initializer_list>
-#include <iterator>
 #include <map>
 #include <memory>
-#include <mutex>
+#include <optional>
+#include <set>
 #include <span>
 #include <stdexcept>
 #include <tuple>
+#include <type_traits>
 #include <unordered_map>
 #include <utility>
+#include <variant>
 #include <vector>
 
 #include "dartfrog/relation.hpp"
-#include "dartfrog/variable.hpp"
-#include "datalog/executor.hpp"
-#include "datalog/query_planner.hpp"
 #include "datalog/var.hpp"
 
 namespace df::datalog {
 
-template <typename V, size_t N> struct ReindexedIndex {
-    df::Variable<std::array<V, N>> *base;
-    std::array<int, N> perm;
-    std::vector<std::vector<std::array<V, N>>> batches;
+class Datalog;
+template <typename V, std::size_t N> struct Predicate;
 
-    template <typename Range>
-    void append_permuted(const Range &src, std::vector<std::array<V, N>> &dst) {
-        dst.reserve(dst.size() + src.size());
-        for (const auto &r : src) {
-            std::array<V, N> t{};
-            for (size_t k = 0; k < N; k++)
-                t[k] = r[perm[k]];
-            dst.push_back(t);
+struct VarRef {
+    int id;
+};
+
+template <class T> using Term = std::variant<VarRef, T>;
+template <class T> using Env = std::vector<std::optional<T>>;
+template <class T>
+using RowCallback = std::function<void(const T *, std::size_t)>;
+
+enum class OpKind { Eq, Ne, In, NotIn, NeVar };
+
+template <class T> struct BinOp {
+    OpKind kind;
+    int lhs;
+    std::vector<T> set;
+    int rhs_var = -1;
+
+    bool check(const Env<T> &env) const {
+        if (lhs < 0 || static_cast<std::size_t>(lhs) >= env.size() ||
+            !env[lhs])
+            return false;
+        const T &a = *env[lhs];
+        switch (kind) {
+        case OpKind::Eq:
+            return !set.empty() && a == set[0];
+        case OpKind::Ne:
+            return !set.empty() && a != set[0];
+        case OpKind::In:
+            return std::find(set.begin(), set.end(), a) != set.end();
+        case OpKind::NotIn:
+            return std::find(set.begin(), set.end(), a) == set.end();
+        case OpKind::NeVar:
+            if (rhs_var < 0 || static_cast<std::size_t>(rhs_var) >= env.size() ||
+                !env[rhs_var])
+                return false;
+            return a != *env[rhs_var];
         }
-    }
-
-    void fold(std::vector<std::array<V, N>> incoming) {
-        if (incoming.empty())
-            return;
-        std::sort(incoming.begin(), incoming.end());
-        incoming.erase(std::unique(incoming.begin(), incoming.end()),
-                       incoming.end());
-        while (!batches.empty() &&
-               batches.back().size() <= 8 * incoming.size()) {
-            std::vector<std::array<V, N>> last = std::move(batches.back());
-            batches.pop_back();
-            std::vector<std::array<V, N>> merged;
-            merged.reserve(last.size() + incoming.size());
-            std::set_union(last.begin(), last.end(), incoming.begin(),
-                           incoming.end(), std::back_inserter(merged));
-            incoming.swap(merged);
-        }
-        batches.push_back(std::move(incoming));
-    }
-
-    // fold the delta set into the index
-    void refresh() {
-        std::vector<std::array<V, N>> incoming;
-        append_permuted(base->recent_data.elements, incoming);
-        fold(std::move(incoming));
-    }
-
-    // fold the entire fact set into the index
-    void prime() {
-        std::vector<std::array<V, N>> incoming;
-        for (const auto &batch : base->stable)
-            append_permuted(batch.elements, incoming);
-        append_permuted(base->recent_data.elements, incoming);
-        fold(std::move(incoming));
+        return false;
     }
 };
 
-template <typename P>
-concept IsPredicate = requires(P &p) {
-    { p.step() } -> std::same_as<bool>;
-    { p.snapshot() } -> std::same_as<void>;
-};
-
-struct PredHandle {
-    void *instance;
-    bool (*step)(void *);
-    void (*snapshot)(void *);
-};
-
-struct EvalHandle {
-    std::unique_ptr<void, void (*)(void *)> storage;
-    void (*call_delta)(void *);
-    void (*call_full)(void *);
-    void operator()() const { call_delta(storage.get()); }
-    void eval_full() const { call_full(storage.get()); }
-};
-
-template <typename F> EvalHandle make_eval(F f) {
-    auto *p = new F(std::move(f));
-    return {{p, +[](void *x) { delete static_cast<F *>(x); }},
-            +[](void *x) { (*static_cast<F *>(x))(); },
-            +[](void *x) { static_cast<F *>(x)->eval_full(); }};
+template <class V> constexpr int var_id(const V &v) {
+    if constexpr (IsVarV<std::remove_cvref_t<V>>)
+        return VarIdV<std::remove_cvref_t<V>>;
+    else
+        return v.id;
 }
 
-template <typename V, size_t N> struct Predicate;
+template <class T> struct EqOp : BinOp<T> {
+    template <class V>
+    EqOp(V x, T c) : BinOp<T>{OpKind::Eq, var_id(x), {std::move(c)}, -1} {}
+};
+
+template <class T> struct NeOp : BinOp<T> {
+    template <class V>
+    NeOp(V x, T c) : BinOp<T>{OpKind::Ne, var_id(x), {std::move(c)}, -1} {}
+};
+
+template <class T> struct InOp : BinOp<T> {
+    template <class V>
+    InOp(V x, std::initializer_list<T> vals)
+        : BinOp<T>{OpKind::In, var_id(x), std::vector<T>(vals), -1} {}
+};
+
+template <class T> struct NotInOp : BinOp<T> {
+    template <class V>
+    NotInOp(V x, std::initializer_list<T> vals)
+        : BinOp<T>{OpKind::NotIn, var_id(x), std::vector<T>(vals), -1} {}
+};
+
+template <class T> struct NeVarOp : BinOp<T> {
+    template <class V, class W>
+    NeVarOp(V x, W y)
+        : BinOp<T>{OpKind::NeVar, var_id(x), {}, var_id(y)} {}
+};
+
+template <class T> struct LambdaGuard {
+    int var;
+    std::function<bool(const T &)> pred;
+
+    bool check(const Env<T> &env) const {
+        if (var < 0 || static_cast<std::size_t>(var) >= env.size() || !env[var])
+            return false;
+        return pred(*env[var]);
+    }
+};
+
+template <class T, class V, class PredFn>
+LambdaGuard<T> where_var(const V &v, PredFn fn) {
+    return {var_id(v), std::function<bool(const T &)>(std::move(fn))};
+}
+
+template <class T> struct ExprGuard {
+    std::vector<int> ids;
+    std::function<bool(const Env<T> &)> pred;
+
+    bool check(const Env<T> &env) const {
+        for (int id : ids)
+            if (id < 0 || static_cast<std::size_t>(id) >= env.size() || !env[id])
+                return false;
+        return pred(env);
+    }
+};
+
+template <class Func, int... VarIds> struct ExpressionFilter {
+    Func func;
+};
+
+template <class Func, int OutVarIdT, int ValueVarIdT, int... GroupVarIdsT>
+struct AggregateFilter {
+    Func func;
+    static constexpr int OutVarId = OutVarIdT;
+    static constexpr int ValueVarId = ValueVarIdT;
+};
+
+template <class Func, int OutVarIdT, int... GroupVarIdsT>
+struct AggregateRowsFilter {
+    Func func;
+    static constexpr int OutVarId = OutVarIdT;
+    static constexpr int ValueVarId = -1;
+};
+
+template <class T> struct IsExpressionFilter : std::false_type {};
+template <class Func, int... Ids>
+struct IsExpressionFilter<ExpressionFilter<Func, Ids...>> : std::true_type {};
+
+template <class T> struct IsAggregateFilter : std::false_type {};
+template <class Func, int Out, int Value, int... Groups>
+struct IsAggregateFilter<AggregateFilter<Func, Out, Value, Groups...>>
+    : std::true_type {};
+template <class Func, int Out, int... Groups>
+struct IsAggregateFilter<AggregateRowsFilter<Func, Out, Groups...>>
+    : std::true_type {};
+
+template <auto... Vars, class Func>
+    requires(IsVarV<std::remove_cvref_t<decltype(Vars)>> && ...)
+auto where(Func &&f) {
+    using F = std::remove_cvref_t<Func>;
+    return ExpressionFilter<F, VarIdV<std::remove_cvref_t<decltype(Vars)>>...>{
+        std::forward<Func>(f)};
+}
+
+template <auto OutVar, auto ValueVar, auto... GroupVars, class Func>
+    requires(IsVarV<std::remove_cvref_t<decltype(OutVar)>> &&
+             IsVarV<std::remove_cvref_t<decltype(ValueVar)>> &&
+             (IsVarV<std::remove_cvref_t<decltype(GroupVars)>> && ...))
+auto group_by(Func &&func) {
+    using F = std::remove_cvref_t<Func>;
+    return AggregateFilter<F, VarIdV<std::remove_cvref_t<decltype(OutVar)>>,
+                           VarIdV<std::remove_cvref_t<decltype(ValueVar)>>,
+                           VarIdV<std::remove_cvref_t<decltype(GroupVars)>>...>{
+        std::forward<Func>(func)};
+}
+
+template <auto OutVar, auto... GroupVars, class Func>
+    requires(IsVarV<std::remove_cvref_t<decltype(OutVar)>> &&
+             (IsVarV<std::remove_cvref_t<decltype(GroupVars)>> && ...))
+auto group_by_rows(Func &&func) {
+    using F = std::remove_cvref_t<Func>;
+    return AggregateRowsFilter<
+        F, VarIdV<std::remove_cvref_t<decltype(OutVar)>>,
+        VarIdV<std::remove_cvref_t<decltype(GroupVars)>>...>{
+        std::forward<Func>(func)};
+}
+
+enum class Cmp { Lt, Le, Gt, Ge, Ne, Eq };
+
+struct CompareItem {
+    Cmp op;
+    int a;
+    int b;
+
+    template <class T> bool check(const Env<T> &env) const {
+        if (a < 0 || b < 0 || static_cast<std::size_t>(a) >= env.size() ||
+            static_cast<std::size_t>(b) >= env.size() || !env[a] || !env[b])
+            return false;
+        const T &x = *env[a];
+        const T &y = *env[b];
+        switch (op) {
+        case Cmp::Lt:
+            return x < y;
+        case Cmp::Le:
+            return x <= y;
+        case Cmp::Gt:
+            return x > y;
+        case Cmp::Ge:
+            return x >= y;
+        case Cmp::Ne:
+            return x != y;
+        case Cmp::Eq:
+            return x == y;
+        }
+        return false;
+    }
+};
+
+template <int A, int B> auto operator<(Var<A>, Var<B>) {
+    return CompareItem{Cmp::Lt, A, B};
+}
+template <int A, int B> auto operator>(Var<A>, Var<B>) {
+    return CompareItem{Cmp::Gt, A, B};
+}
+template <int A, int B> auto operator<=(Var<A>, Var<B>) {
+    return CompareItem{Cmp::Le, A, B};
+}
+template <int A, int B> auto operator>=(Var<A>, Var<B>) {
+    return CompareItem{Cmp::Ge, A, B};
+}
+template <int A, int B> auto operator!=(Var<A>, Var<B>) {
+    return CompareItem{Cmp::Ne, A, B};
+}
+template <int A, int B> auto operator==(Var<A>, Var<B>) {
+    return CompareItem{Cmp::Eq, A, B};
+}
+
+template <class T> struct PredView {
+    void *obj = nullptr;
+    std::size_t arity = 0;
+    void (*for_each_row)(void *, const RowCallback<T> &) = nullptr;
+    bool (*add_row)(void *, const T *, std::size_t) = nullptr;
+    void (*for_each_matching)(void *, const int *, std::size_t, const T *,
+                              const RowCallback<T> &) = nullptr;
+    bool (*flush)(void *) = nullptr;
+};
+
+template <class T> struct AtomSpec {
+    PredView<T> view;
+    std::vector<Term<T>> terms;
+};
+
+template <class T> struct PosAtom {
+    AtomSpec<T> spec;
+};
+
+template <class T> struct NegAtom {
+    AtomSpec<T> spec;
+};
+
+template <class T> struct AggregateSpec {
+    int out_var = -1;
+    int value_var = -1;
+    std::vector<int> group_vars;
+    std::function<T(const std::vector<std::vector<T>> &)> reduce;
+};
+
+template <class T>
+using BodyItem =
+    std::variant<PosAtom<T>, NegAtom<T>, BinOp<T>, LambdaGuard<T>, ExprGuard<T>,
+                 CompareItem>;
+
+template <class T> struct Rule {
+    std::vector<AtomSpec<T>> heads;
+    std::vector<BodyItem<T>> body;
+    std::optional<AggregateSpec<T>> aggregate;
+    std::size_t num_vars = 0;
+};
+
+template <class T, class Next>
+void append_rule_item(Rule<T> &rule, Next next);
+
+template <class T, class A> Term<T> make_term(const A &arg);
+
+template <class T, std::size_t N> struct Atom {
+    using value_type = T;
+    static constexpr std::size_t arity = N;
+
+    PredView<T> view;
+    std::array<Term<T>, N> terms;
+    bool neg = false;
+
+    Atom operator!() const {
+        Atom copy = *this;
+        copy.neg = !copy.neg;
+        return copy;
+    }
+
+    AtomSpec<T> spec() const {
+        return AtomSpec<T>{view, std::vector<Term<T>>(terms.begin(),
+                                                      terms.end())};
+    }
+
+    template <class First> Rule<T> operator<=(First first) const {
+        Rule<T> rule;
+        rule.heads.push_back(spec());
+        append_rule_item(rule, std::move(first));
+        return rule;
+    }
+};
+
+template <class T> struct MultiHead {
+    std::vector<AtomSpec<T>> heads;
+
+    template <class Body> Rule<T> operator<=(Body body) const {
+        Rule<T> rule;
+        rule.heads = heads;
+        append_rule_item(rule, std::move(body));
+        return rule;
+    }
+};
+
+template <class T> struct IsAtom : std::false_type {};
+template <class T, std::size_t N> struct IsAtom<Atom<T, N>> : std::true_type {};
+
+template <class T, class Func, int... Ids>
+ExprGuard<T> make_expr_guard(ExpressionFilter<Func, Ids...> &&f) {
+    Func fn = std::move(f.func);
+    return ExprGuard<T>{
+        std::vector<int>{Ids...},
+        [fn = std::move(fn)](const Env<T> &env) { return fn(*env[Ids]...); }};
+}
+
+template <class> struct FirstArgument;
+
+template <class R, class C, class A>
+struct FirstArgument<R (C::*)(A) const> {
+    using type = A;
+};
+
+template <class R, class C, class A> struct FirstArgument<R (C::*)(A)> {
+    using type = A;
+};
+
+template <class> struct SpanArrayWidth;
+
+template <class T, std::size_t W, std::size_t E>
+struct SpanArrayWidth<std::span<const std::array<T, W>, E>>
+    : std::integral_constant<std::size_t, W> {};
+
+template <class T, class Func, int Out, int Value, int... Groups>
+AggregateSpec<T>
+make_aggregate(AggregateFilter<Func, Out, Value, Groups...> &&f) {
+    Func fn = std::move(f.func);
+    AggregateSpec<T> spec;
+    spec.out_var = Out;
+    spec.value_var = Value;
+    spec.group_vars = {Groups...};
+    spec.reduce = [fn = std::move(fn)](
+                      const std::vector<std::vector<T>> &rows) -> T {
+        std::vector<T> values;
+        values.reserve(rows.size());
+        for (const auto &row : rows)
+            if (static_cast<std::size_t>(Value) < row.size())
+                values.push_back(row[Value]);
+        return static_cast<T>(fn(std::span<const T>(values.data(),
+                                                    values.size())));
+    };
+    return spec;
+}
+
+template <class T, class Func, int Out, int... Groups>
+AggregateSpec<T>
+make_aggregate(AggregateRowsFilter<Func, Out, Groups...> &&f) {
+    using Arg = std::remove_cvref_t<
+        typename FirstArgument<decltype(&Func::operator())>::type>;
+    constexpr std::size_t W = SpanArrayWidth<Arg>::value;
+    Func fn = std::move(f.func);
+    AggregateSpec<T> spec;
+    spec.out_var = Out;
+    spec.group_vars = {Groups...};
+    spec.reduce = [fn = std::move(fn)](
+                      const std::vector<std::vector<T>> &rows) -> T {
+        std::vector<std::array<T, W>> converted;
+        converted.reserve(rows.size());
+        for (const auto &row : rows) {
+            std::array<T, W> out{};
+            for (std::size_t i = 0; i < W; ++i)
+                if (i < row.size())
+                    out[i] = row[i];
+            converted.push_back(std::move(out));
+        }
+        return static_cast<T>(fn(std::span<const std::array<T, W>>(
+            converted.data(), converted.size())));
+    };
+    return spec;
+}
+
+template <class T, class Next>
+void append_rule_item(Rule<T> &rule, Next next) {
+    using N = std::remove_cvref_t<Next>;
+    static_assert(IsAtom<N>::value || IsAggregateFilter<N>::value ||
+                      IsExpressionFilter<N>::value ||
+                      std::is_base_of_v<BinOp<T>, N> ||
+                      std::is_same_v<N, LambdaGuard<T>> ||
+                      std::is_same_v<N, CompareItem>,
+                  "unsupported rule body item");
+    if constexpr (IsAtom<N>::value) {
+        static_assert(std::is_same_v<typename N::value_type, T>);
+        if (next.neg)
+            rule.body.push_back(NegAtom<T>{next.spec()});
+        else
+            rule.body.push_back(PosAtom<T>{next.spec()});
+    } else if constexpr (IsAggregateFilter<N>::value) {
+        rule.aggregate = make_aggregate<T>(std::move(next));
+    } else if constexpr (IsExpressionFilter<N>::value) {
+        rule.body.push_back(make_expr_guard<T>(std::move(next)));
+    } else if constexpr (std::is_base_of_v<BinOp<T>, N>) {
+        rule.body.push_back(BinOp<T>(std::move(next)));
+    } else {
+        rule.body.push_back(std::move(next));
+    }
+}
+
+template <class T, class Next>
+Rule<T> operator,(Rule<T> rule, Next next) {
+    append_rule_item(rule, std::move(next));
+    return rule;
+}
+
+template <class T, std::size_t A, std::size_t B>
+MultiHead<T> operator,(Atom<T, A> a, Atom<T, B> b) {
+    return MultiHead<T>{{a.spec(), b.spec()}};
+}
+
+template <class T, std::size_t B>
+MultiHead<T> operator,(MultiHead<T> head, Atom<T, B> b) {
+    head.heads.push_back(b.spec());
+    return head;
+}
+
+template <class T> struct VectorHash {
+    std::size_t operator()(const std::vector<T> &v) const {
+        std::size_t seed = v.size();
+        for (const auto &x : v)
+            seed ^= std::hash<T>{}(x) + 0x9e3779b97f4a7c15ULL + (seed << 6) +
+                    (seed >> 2);
+        return seed;
+    }
+};
+
+template <class V, std::size_t N> struct Predicate {
+    using Row = std::array<V, N>;
+
+    struct Index;
+
+    std::set<Row> rows;
+    std::set<Row> pending;
+    mutable std::vector<std::unique_ptr<Index>> indexes;
+    mutable std::size_t version = 0;
+
+    Predicate() = default;
+    explicit Predicate(Datalog &dl);
+    Predicate(const Predicate &other)
+        : rows(other.rows), pending(other.pending), version(other.version) {}
+    Predicate &operator=(const Predicate &other) {
+        rows = other.rows;
+        pending = other.pending;
+        version = other.version;
+        indexes.clear();
+        return *this;
+    }
+    Predicate(Predicate &&) noexcept = default;
+    Predicate &operator=(Predicate &&) noexcept = default;
+
+    PredView<V> view() const {
+        return PredView<V>{
+            const_cast<Predicate *>(this),
+            N,
+            &Predicate::for_each_row_impl,
+            &Predicate::add_row_impl,
+            &Predicate::for_each_matching_impl,
+            &Predicate::flush_impl};
+    }
+
+    void insert(df::Relation<Row> rel) {
+        const std::size_t before = rows.size();
+        rows.insert(rel.begin(), rel.end());
+        if (rows.size() != before)
+            ++version;
+    }
+
+    bool add(const Row &row) {
+        if (!rows.insert(row).second)
+            return false;
+        ++version;
+        return true;
+    }
+
+    bool stage(const Row &row) {
+        if (rows.contains(row))
+            return false;
+        return pending.insert(row).second;
+    }
+
+    static bool flush_impl(void *obj) {
+        auto *self = static_cast<Predicate *>(obj);
+        if (self->pending.empty())
+            return false;
+        const std::size_t before = self->rows.size();
+        for (const auto &row : self->pending)
+            self->rows.insert(row);
+        self->pending.clear();
+        if (self->rows.size() == before)
+            return false;
+        ++self->version;
+        return true;
+    }
+
+    void commit() {}
+
+    bool stable_contains(const Row &row) const { return rows.contains(row); }
+
+    std::vector<Row> peek() const {
+        return std::vector<Row>(rows.begin(), rows.end());
+    }
+
+    std::vector<Row> extract() const { return peek(); }
+
+    template <class... Args> Atom<V, N> operator()(Args... args) const {
+        static_assert(sizeof...(Args) == N);
+        return Atom<V, N>{view(), {make_term<V>(args)...}, false};
+    }
+
+    struct Index {
+        std::vector<int> cols;
+        std::unordered_map<std::vector<V>, std::vector<const Row *>,
+                           VectorHash<V>>
+            map;
+        std::size_t built = static_cast<std::size_t>(-1);
+    };
+
+    Index &ensure_index(const int *cols, std::size_t ncols) const {
+        Index *found = nullptr;
+        for (const auto &index : indexes) {
+            if (index->cols.size() == ncols &&
+                std::equal(index->cols.begin(), index->cols.end(), cols)) {
+                found = index.get();
+                break;
+            }
+        }
+        if (found == nullptr) {
+            auto created = std::make_unique<Index>();
+            created->cols.assign(cols, cols + ncols);
+            found = created.get();
+            indexes.push_back(std::move(created));
+        }
+        if (found->built != version) {
+            found->map.clear();
+            for (const auto &row : rows) {
+                std::vector<V> key;
+                key.reserve(ncols);
+                for (std::size_t i = 0; i < ncols; ++i)
+                    key.push_back(row[static_cast<std::size_t>(cols[i])]);
+                found->map[std::move(key)].push_back(&row);
+            }
+            found->built = version;
+        }
+        return *found;
+    }
+
+    static void for_each_row_impl(void *obj, const RowCallback<V> &fn) {
+        auto *self = static_cast<Predicate *>(obj);
+        for (const auto &row : self->rows)
+            fn(row.data(), N);
+    }
+
+    static bool add_row_impl(void *obj, const V *data, std::size_t n) {
+        if (n != N)
+            return false;
+        auto *self = static_cast<Predicate *>(obj);
+        Row row{};
+        for (std::size_t i = 0; i < N; ++i)
+            row[i] = data[i];
+        return self->stage(row);
+    }
+
+    static void for_each_matching_impl(void *obj, const int *cols,
+                                       std::size_t ncols, const V *key,
+                                       const RowCallback<V> &fn) {
+        auto *self = static_cast<Predicate *>(obj);
+        if (ncols == 0) {
+            for_each_row_impl(obj, fn);
+            return;
+        }
+        const Index &index = self->ensure_index(cols, ncols);
+        std::vector<V> lookup(key, key + ncols);
+        auto it = index.map.find(lookup);
+        if (it == index.map.end())
+            return;
+        for (const Row *row : it->second)
+            fn(row->data(), N);
+    }
+};
+
+template <class T, class A> Term<T> make_term(const A &arg) {
+    if constexpr (IsVarV<std::remove_cvref_t<A>>)
+        return VarRef{VarIdV<std::remove_cvref_t<A>>};
+    else
+        return Term<T>{static_cast<T>(arg)};
+}
+
+template <class T>
+bool unify_terms(const std::vector<Term<T>> &terms, const T *row,
+                 std::size_t n, Env<T> &env) {
+    if (terms.size() != n)
+        return false;
+    for (std::size_t c = 0; c < n; ++c) {
+        if (const auto *var = std::get_if<VarRef>(&terms[c])) {
+            if (var->id < 0 || static_cast<std::size_t>(var->id) >= env.size())
+                return false;
+            if (env[var->id]) {
+                if (*env[var->id] != row[c])
+                    return false;
+            } else {
+                env[var->id] = row[c];
+            }
+        } else if (std::get<T>(terms[c]) != row[c]) {
+            return false;
+        }
+    }
+    return true;
+}
+
+template <class T>
+void build_key(const AtomSpec<T> &spec, const Env<T> &env,
+               std::vector<int> &cols, std::vector<T> &key) {
+    for (std::size_t c = 0; c < spec.terms.size(); ++c) {
+        if (const auto *var = std::get_if<VarRef>(&spec.terms[c])) {
+            if (var->id >= 0 && static_cast<std::size_t>(var->id) < env.size() &&
+                env[var->id]) {
+                cols.push_back(static_cast<int>(c));
+                key.push_back(*env[var->id]);
+            }
+        } else {
+            cols.push_back(static_cast<int>(c));
+            key.push_back(std::get<T>(spec.terms[c]));
+        }
+    }
+}
+
+template <class T, class Emit>
+void walk_body(const Rule<T> &rule, std::size_t item, Env<T> &env,
+               const Emit &emit) {
+    if (item == rule.body.size()) {
+        emit(env);
+        return;
+    }
+
+    std::visit(
+        [&](const auto &entry) {
+            using E = std::remove_cvref_t<decltype(entry)>;
+            if constexpr (std::is_same_v<E, PosAtom<T>>) {
+                std::vector<int> cols;
+                std::vector<T> key;
+                build_key(entry.spec, env, cols, key);
+                entry.spec.view.for_each_matching(
+                    entry.spec.view.obj, cols.data(), cols.size(), key.data(),
+                    [&](const T *row, std::size_t n) {
+                        Env<T> next = env;
+                        if (unify_terms(entry.spec.terms, row, n, next))
+                            walk_body(rule, item + 1, next, emit);
+                    });
+            } else if constexpr (std::is_same_v<E, NegAtom<T>>) {
+                std::vector<int> cols;
+                std::vector<T> key;
+                build_key(entry.spec, env, cols, key);
+                bool matched = false;
+                entry.spec.view.for_each_matching(
+                    entry.spec.view.obj, cols.data(), cols.size(), key.data(),
+                    [&](const T *row, std::size_t n) {
+                        if (matched)
+                            return;
+                        Env<T> next = env;
+                        if (unify_terms(entry.spec.terms, row, n, next))
+                            matched = true;
+                    });
+                if (!matched)
+                    walk_body(rule, item + 1, env, emit);
+            } else if constexpr (std::is_same_v<E, CompareItem>) {
+                if (entry.template check<T>(env))
+                    walk_body(rule, item + 1, env, emit);
+            } else {
+                if (entry.check(env))
+                    walk_body(rule, item + 1, env, emit);
+            }
+        },
+        rule.body[item]);
+}
+
+template <class T>
+bool emit_heads(const Rule<T> &rule, const Env<T> &env) {
+    bool added = false;
+    for (const auto &head : rule.heads) {
+        std::vector<T> out;
+        out.reserve(head.terms.size());
+        bool complete = true;
+        for (const auto &term : head.terms) {
+            if (const auto *var = std::get_if<VarRef>(&term)) {
+                if (var->id < 0 ||
+                    static_cast<std::size_t>(var->id) >= env.size() ||
+                    !env[var->id]) {
+                    complete = false;
+                    break;
+                }
+                out.push_back(*env[var->id]);
+            } else {
+                out.push_back(std::get<T>(term));
+            }
+        }
+        if (complete)
+            added |= head.view.add_row(head.view.obj, out.data(), out.size());
+    }
+    return added;
+}
+
+template <class T> std::vector<T> full_row(const Env<T> &env) {
+    std::vector<T> row(env.size());
+    for (std::size_t i = 0; i < env.size(); ++i)
+        if (env[i])
+            row[i] = *env[i];
+    return row;
+}
+
+template <class T> bool eval_rule(const Rule<T> &rule) {
+    bool added = false;
+    Env<T> root(rule.num_vars);
+
+    if (rule.aggregate) {
+        std::map<std::vector<T>, std::vector<std::vector<T>>> groups;
+        walk_body(rule, 0, root, [&](const Env<T> &env) {
+            std::vector<T> key;
+            key.reserve(rule.aggregate->group_vars.size());
+            for (int var : rule.aggregate->group_vars)
+                key.push_back(var >= 0 &&
+                                      static_cast<std::size_t>(var) < env.size() &&
+                                      env[var]
+                                  ? *env[var]
+                                  : T{});
+            groups[std::move(key)].push_back(full_row(env));
+        });
+        for (const auto &[key, rows] : groups) {
+            const T value = rule.aggregate->reduce(rows);
+            Env<T> out(rule.num_vars);
+            for (std::size_t i = 0; i < rule.aggregate->group_vars.size(); ++i)
+                out[rule.aggregate->group_vars[i]] = key[i];
+            if (rule.aggregate->out_var >= 0 &&
+                static_cast<std::size_t>(rule.aggregate->out_var) < out.size())
+                out[rule.aggregate->out_var] = value;
+            added |= emit_heads(rule, out);
+        }
+        return added;
+    }
+
+    walk_body(rule, 0, root, [&](const Env<T> &env) {
+        added |= emit_heads(rule, env);
+    });
+    return added;
+}
+
+template <class T>
+void note_term_vars(const AtomSpec<T> &spec, int &max_var) {
+    for (const auto &term : spec.terms)
+        if (const auto *var = std::get_if<VarRef>(&term))
+            max_var = std::max(max_var, var->id);
+}
+
+template <class T> std::size_t compute_num_vars(const Rule<T> &rule) {
+    int max_var = -1;
+    for (const auto &head : rule.heads)
+        note_term_vars(head, max_var);
+    for (const auto &item : rule.body) {
+        std::visit(
+            [&](const auto &entry) {
+                using E = std::remove_cvref_t<decltype(entry)>;
+                if constexpr (std::is_same_v<E, PosAtom<T>> ||
+                              std::is_same_v<E, NegAtom<T>>) {
+                    note_term_vars(entry.spec, max_var);
+                } else if constexpr (std::is_same_v<E, BinOp<T>>) {
+                    max_var = std::max(max_var, entry.lhs);
+                    max_var = std::max(max_var, entry.rhs_var);
+                } else if constexpr (std::is_same_v<E, LambdaGuard<T>>) {
+                    max_var = std::max(max_var, entry.var);
+                } else if constexpr (std::is_same_v<E, ExprGuard<T>>) {
+                    for (int id : entry.ids)
+                        max_var = std::max(max_var, id);
+                } else if constexpr (std::is_same_v<E, CompareItem>) {
+                    max_var = std::max(max_var, entry.a);
+                    max_var = std::max(max_var, entry.b);
+                }
+            },
+            item);
+    }
+    if (rule.aggregate) {
+        max_var = std::max(max_var, rule.aggregate->out_var);
+        max_var = std::max(max_var, rule.aggregate->value_var);
+        for (int id : rule.aggregate->group_vars)
+            max_var = std::max(max_var, id);
+    }
+    return max_var < 0 ? 0 : static_cast<std::size_t>(max_var + 1);
+}
 
 class Datalog {
-    std::vector<PredHandle> predicates;
-    std::vector<EvalHandle> evaluators;
+  public:
+    Datalog() = default;
+    explicit Datalog(std::size_t) {}
 
-    std::unordered_map<const void *, size_t> pred_to_idx;
-    size_t next_idx = 0;
+    void register_predicate(void *predicate, bool (*flush)(void *)) {
+        get_or_add_pred(predicate);
+        add_flush(predicate, flush);
+    }
+
+    template <class T> void add_rule(Rule<T> rule) {
+        rule.num_vars = compute_num_vars(rule);
+
+        std::vector<std::size_t> head_ids;
+        head_ids.reserve(rule.heads.size());
+        for (const auto &head : rule.heads) {
+            head_ids.push_back(get_or_add_pred(head.view.obj));
+            add_flush(head.view.obj, head.view.flush);
+        }
+
+        for (std::size_t head : head_ids) {
+            for (const auto &item : rule.body) {
+                std::visit(
+                    [&](const auto &entry) {
+                        using E = std::remove_cvref_t<decltype(entry)>;
+                        if constexpr (std::is_same_v<E, PosAtom<T>>) {
+                            add_dep(get_or_add_pred(entry.spec.view.obj), head,
+                                    false);
+                        } else if constexpr (std::is_same_v<E, NegAtom<T>>) {
+                            add_dep(get_or_add_pred(entry.spec.view.obj), head,
+                                    true);
+                        }
+                    },
+                    item);
+            }
+        }
+
+        for (std::size_t i = 1; i < head_ids.size(); ++i) {
+            add_dep(head_ids[0], head_ids[i], false);
+            add_dep(head_ids[i], head_ids[0], false);
+        }
+
+        eval_head_idx.push_back(head_ids.empty() ? 0 : head_ids[0]);
+        rules.push_back(
+            {[r = std::move(rule)]() mutable { return eval_rule(r); }});
+    }
+
+    void solve() {
+        for (const auto &stratum : compute_strata()) {
+            bool changed = true;
+            while (changed) {
+                for (std::size_t rule : stratum)
+                    rules[rule].eval();
+                changed = false;
+                for (const auto &entry : flush_entries)
+                    changed = entry.flush(entry.predicate) || changed;
+            }
+        }
+    }
+
+    template <class V> void make_symmetric(Predicate<V, 2> &pred);
+
+    template <int... Cols, class V, std::size_t N>
+        requires(sizeof...(Cols) == N)
+    void make_reindexed(Predicate<V, N> &source, Predicate<V, N> &target);
+
+  private:
     struct DepEdge {
-        size_t to;
+        std::size_t to;
         bool negative;
     };
-    std::vector<std::vector<DepEdge>> dep_edges;
-    std::vector<size_t> eval_head_idx;
 
-    struct RuleAccess {
-        std::vector<size_t> inputs;
-        std::vector<size_t> outputs;
-    };
-    std::vector<RuleAccess> rule_access;
-    std::vector<size_t> registered_pred_ids;
-    size_t worker_count = std::max(1u, std::thread::hardware_concurrency());
-
-    // Type-erased registry of maintained reindexed indexes
-    // A given (predicate, order) should only be materialized once
-    // and shared across every rule that needs it.
-    struct IndexEntry {
-        std::unique_ptr<void, void (*)(void *)> storage;
-        void (*refresh)(void *);
-        void (*prime)(void *);
-        const void *batches_ptr;
-        const void *base;
-    };
-    std::vector<IndexEntry> indexes;
-    std::map<std::pair<const void *, uint64_t>, size_t> index_registry;
-
-    struct PassGraph {
-        std::vector<ThreadExecutor::Task> tasks;
-        // input, current pass outputs, next pass outputs
-        std::vector<std::array<unsigned char, 3>> changed;
+    struct RuleEntry {
+        std::function<bool()> eval;
     };
 
-    void refresh_all_indexes() {
-        for (auto &e : indexes)
-            e.refresh(e.storage.get());
+    struct FlushEntry {
+        void *predicate;
+        bool (*flush)(void *);
+    };
+
+    void add_flush(void *predicate, bool (*flush)(void *)) {
+        if (flush == nullptr || flush_set.contains(predicate))
+            return;
+        flush_set.insert(predicate);
+        flush_entries.push_back({predicate, flush});
     }
 
-    void prime_all_indexes() {
-        for (auto &e : indexes)
-            e.prime(e.storage.get());
-    }
-
-    size_t get_or_add_pred(const void *p) {
-        auto [it, inserted] = pred_to_idx.emplace(p, next_idx);
+    std::size_t get_or_add_pred(const void *predicate) {
+        auto [it, inserted] = pred_to_idx.emplace(predicate, next_idx);
         if (inserted) {
             ++next_idx;
             dep_edges.emplace_back();
@@ -165,487 +914,92 @@ class Datalog {
         return it->second;
     }
 
-    void add_dep(size_t from, size_t to, bool negative) {
+    void add_dep(std::size_t from, std::size_t to, bool negative) {
         dep_edges[from].push_back({to, negative});
     }
 
-    template <typename Atoms, size_t... Is>
-    void register_pos_deps(const Atoms &atoms, size_t head_idx,
-                           std::index_sequence<Is...>) {
-        (add_dep(get_or_add_pred(std::get<Is>(atoms).pred), head_idx, false),
-         ...);
-    }
-
-    template <typename Filters>
-    void register_neg_deps(const Filters &filters, size_t head_idx) {
-        for_indices<std::tuple_size_v<Filters>>([&]<size_t F>() {
-            using Filt = std::tuple_element_t<F, Filters>;
-            if constexpr (IsNegated<Filt>::value)
-                add_dep(get_or_add_pred(std::get<F>(filters).pred), head_idx,
-                        true);
-        });
-    }
-
-    std::vector<std::vector<size_t>> compute_strata() const {
-        size_t predicate_count = next_idx;
+    std::vector<std::vector<std::size_t>> compute_strata() const {
+        const std::size_t predicate_count = next_idx;
         std::vector<int> strata(predicate_count, 0);
-        for (size_t round = 0; round < predicate_count + 1; round++) {
+        for (std::size_t round = 0; round <= predicate_count; ++round) {
             bool changed = false;
-            for (size_t from = 0; from < predicate_count; from++) {
+            for (std::size_t from = 0; from < predicate_count; ++from) {
                 for (const auto &edge : dep_edges[from]) {
-                    int new_stratum = strata[from] + (edge.negative ? 1 : 0);
-                    if (new_stratum > strata[edge.to]) {
-                        strata[edge.to] = new_stratum;
+                    const int next = strata[from] + (edge.negative ? 1 : 0);
+                    if (next > strata[edge.to]) {
+                        strata[edge.to] = next;
                         changed = true;
                     }
                 }
             }
             if (!changed)
                 break;
-            // Bellman-ford guaranteed to terminate within N rounds, so reaching
-            // this means the program has a dependency cycle somewhere
             if (round == predicate_count)
                 throw std::logic_error(
                     "Datalog program is not stratifiable: "
                     "negation cycle detected in predicate dependency graph.");
         }
-        int max_s = strata.empty()
-                        ? 0
-                        : *std::max_element(strata.begin(), strata.end());
-        std::vector<std::vector<size_t>> result(max_s + 1);
-        for (size_t i = 0; i < evaluators.size(); i++) {
-            size_t head_pred_idx = eval_head_idx[i];
-            result[head_pred_idx < predicate_count ? strata[head_pred_idx] : 0]
+        int max_stratum = 0;
+        for (int value : strata)
+            max_stratum = std::max(max_stratum, value);
+        std::vector<std::vector<std::size_t>> result(
+            static_cast<std::size_t>(max_stratum) + 1);
+        for (std::size_t i = 0; i < rules.size(); ++i)
+            result[static_cast<std::size_t>(strata[eval_head_idx[i]])]
                 .push_back(i);
-        }
         return result;
     }
 
-    void build_pass_graph(PassGraph &graph, const std::vector<size_t> &evals) {
-        const size_t count = evals.size();
-        const size_t width = count + predicates.size();
-        graph.tasks.resize(2 * width);
-        graph.changed.resize(next_idx);
-        auto link = [&](size_t from, size_t to) {
-            graph.tasks[from].successors.push_back(to);
-            ++graph.tasks[to].prerequisites;
-        };
-        for (size_t pass = 0; pass < 2; ++pass) {
-            const size_t offset = pass * width;
-            for (size_t r = 0; r < count; ++r) {
-                const size_t rule = evals[r];
-                graph.tasks[offset + r].call = [this, &graph, rule, pass] {
-                    bool active = false;
-                    for (size_t input : rule_access[rule].inputs)
-                        active = active || graph.changed[input][pass];
-                    if (active)
-                        evaluators[rule]();
-                };
-            }
-            for (size_t p = 0; p < predicates.size(); ++p) {
-                const size_t id = registered_pred_ids[p];
-                const size_t publish = offset + count + p;
-                graph.tasks[publish].call = [this, &graph, p, id, pass] {
-                    auto &predicate = predicates[p];
-                    const bool changed = predicate.step(predicate.instance);
-                    graph.changed[id][pass + 1] = changed;
-                    if (changed) {
-                        predicate.snapshot(predicate.instance);
-                        for (auto &index : indexes)
-                            if (index.base == predicate.instance)
-                                index.refresh(index.storage.get());
-                    }
-                };
-                for (size_t r = 0; r < count; ++r) {
-                    const auto &access = rule_access[evals[r]];
-                    const bool reads = std::find(
-                        access.inputs.begin(), access.inputs.end(), id) !=
-                            access.inputs.end();
-                    const bool writes = std::find(
-                        access.outputs.begin(), access.outputs.end(), id) !=
-                            access.outputs.end();
-                    if (reads || writes) {
-                        link(offset + r, publish);
-                        if (pass == 0)
-                            link(publish, width + r);
-                    }
-                }
-                if (pass == 0)
-                    link(publish, width + count + p);
-            }
-            if (pass == 0)
-                for (size_t r = 0; r < count; ++r)
-                    link(r, width + r);
-        }
-    }
-
-    void run_parallel(ThreadExecutor &executor,
-                  const std::vector<size_t> &evals) {
-        std::vector<ThreadExecutor::Task> tasks(evals.size());
-        for (size_t r = 0; r < evals.size(); ++r)
-            tasks[r].call = [this, rule = evals[r]] {
-                evaluators[rule].eval_full();
-            };
-        executor.run(tasks);
-    }
-
-  public:
-    Datalog() = default;
-    explicit Datalog(size_t workers)
-        : worker_count(std::max<size_t>(1, workers)) {}
-
-    template <IsPredicate P> void register_predicate(P *p) {
-        const size_t id = get_or_add_pred(p);
-        if (std::find(
-            registered_pred_ids.begin(), registered_pred_ids.end(), id) !=
-                registered_pred_ids.end()) {
-            return;
-        }
-        registered_pred_ids.push_back(id);
-        predicates.push_back(
-            {p, +[](void *x) { return static_cast<P *>(x)->step(); },
-             +[](void *x) { static_cast<P *>(x)->snapshot(); }});
-    }
-
-    // Return the maintained reindexed index for (base, Perm...), creating it on
-    // first request.
-    template <int... Perm, typename V, size_t N>
-    const std::vector<std::vector<std::array<V, N>>> *
-    get_or_make_index(df::Variable<std::array<V, N>> *base,
-                      const void *owner = nullptr) {
-        static_assert(sizeof...(Perm) == N,
-                      "permutation width must equal the predicate arity");
-        uint64_t code = N;
-        ((code =
-              (code << 4) | static_cast<uint64_t>(static_cast<unsigned>(Perm))),
-         ...);
-        const auto key = std::make_pair(static_cast<const void *>(base), code);
-        if (auto it = index_registry.find(key); it != index_registry.end()) {
-            if (owner != nullptr)
-                indexes[it->second].base = owner;
-            return static_cast<
-                const std::vector<std::vector<std::array<V, N>>> *>(
-                indexes[it->second].batches_ptr);
-        }
-        auto *ri = new ReindexedIndex<V, N>{base, {Perm...}, {}};
-        indexes.push_back(IndexEntry{
-            {ri,
-             +[](void *p) { delete static_cast<ReindexedIndex<V, N> *>(p); }},
-            +[](void *p) { static_cast<ReindexedIndex<V, N> *>(p)->refresh(); },
-            +[](void *p) { static_cast<ReindexedIndex<V, N> *>(p)->prime(); },
-            &ri->batches, owner});
-        index_registry[key] = indexes.size() - 1;
-        return &ri->batches;
-    }
-
-    template <typename Planner> void bind_indexes(Planner &p) {
-        constexpr size_t numAtoms = Planner::NumAtoms;
-        for_indices<numAtoms>([&]<size_t S>() {
-            for_indices<numAtoms>([&]<size_t I>() {
-                if constexpr (I != S) {
-                    constexpr auto perm =
-                        Planner::template atom_reindex_perm<S, I>();
-                    if constexpr (!is_identity_perm(perm)) {
-                        auto *base = std::get<I>(p.atoms).pred;
-                        p.index_batches[S][I] =
-                            [&]<size_t... Ks>(
-                                std::index_sequence<Ks...>) -> const void * {
-                            return get_or_make_index<perm[Ks]...>(&base->var, base);
-                        }(std::make_index_sequence<perm.size()>{});
-                    }
-                }
-            });
-        });
-    }
-
-    template <typename V> void make_symmetric(Predicate<V, 2> &pred);
-
-    template <int... Cols, typename V, size_t N>
-        requires(sizeof...(Cols) == N)
-    void make_reindexed(Predicate<V, N> &source, Predicate<V, N> &target);
-
-    template <typename HeadPred, typename... HeadVars, typename BodyPred,
-              typename... BodyVars>
-    void add_rule(const Rule<Term<HeadPred, HeadVars...>,
-                             Term<BodyPred, BodyVars...>> &rule) {
-        if constexpr (sizeof...(HeadVars) == sizeof...(BodyVars)) {
-            if constexpr ((std::is_same_v<HeadVars, BodyVars> && ...)) {
-                size_t head_idx = get_or_add_pred(rule.head.pred);
-                const size_t bodyIdx = get_or_add_pred(rule.body.pred);
-                add_dep(bodyIdx, head_idx, false);
-
-                rule_access.push_back({{bodyIdx}, {head_idx}});
-                eval_head_idx.push_back(head_idx);
-                struct IdentityEval {
-                    HeadPred *head;
-                    BodyPred *body;
-                    void operator()() const {
-                        head->insert(body->var.recent_data);
-                    }
-                    void eval_full() const {
-                        for (const auto &batch : body->var.stable)
-                            head->insert(batch);
-                    }
-                };
-
-                evaluators.push_back(
-                    make_eval(IdentityEval{rule.head.pred, rule.body.pred}));
-                return;
-            }
-        }
-        add_rule(Rule{rule.head, body_as_conjunction(rule.body)});
-    }
-
-    template <typename Head, typename Body>
-    void add_rule(const Rule<Head, Body> &rule) {
-        auto heads = heads_as_tuple(rule.head);
-        const auto &body = body_as_conjunction(rule.body);
-        using Atoms = std::remove_cvref_t<decltype(body.pos)>;
-        using Filters = std::remove_cvref_t<decltype(body.filt)>;
-        constexpr size_t numHeads = std::tuple_size_v<decltype(heads)>;
-        const std::array<size_t, numHeads> headIdxs =
-            [&]<size_t... Hs>(std::index_sequence<Hs...>) {
-                return std::array<size_t, numHeads>{
-                    get_or_add_pred(std::get<Hs>(heads).pred)...};
-            }(std::make_index_sequence<numHeads>{});
-        for (size_t hi : headIdxs) {
-            register_pos_deps(
-                body.pos, hi,
-                std::make_index_sequence<std::tuple_size_v<Atoms>>{});
-            register_neg_deps<Filters>(body.filt, hi);
-        }
-        // Tie every head to headIdxs[0]'s stratum with zero-weight edges.
-        for (size_t k = 1; k < numHeads; k++) {
-            add_dep(headIdxs[0], headIdxs[k], false);
-            add_dep(headIdxs[k], headIdxs[0], false);
-        }
-
-        RuleAccess access{{}, {headIdxs.begin(), headIdxs.end()}};
-        for_indices<std::tuple_size_v<Atoms>>([&]<size_t I>() {
-            access.inputs.push_back(get_or_add_pred(std::get<I>(body.pos).pred));
-        });
-        for_indices<std::tuple_size_v<Filters>>([&]<size_t F>() {
-            if constexpr (IsNegated<std::tuple_element_t<F, Filters>>::value)
-                access.inputs.push_back(
-                    get_or_add_pred(std::get<F>(body.filt).pred));
-        });
-        rule_access.push_back(std::move(access));
-
-        eval_head_idx.push_back(headIdxs[0]);
-        QueryPlanner<decltype(heads), Atoms, Filters> runner{
-            std::move(heads), body.pos, body.filt};
-        bind_indexes(runner);
-        evaluators.push_back(make_eval(std::move(runner)));
-    }
-
-    void solve() {
-        const auto stratumEvals = compute_strata();
-        ThreadExecutor executor(
-            std::min(worker_count, std::max<size_t>(1, evaluators.size())));
-
-        prime_all_indexes();
-
-        for (const auto &evals : stratumEvals) {
-            for (auto &h : predicates)
-                h.step(h.instance);
-
-            for (auto &h : predicates)
-                h.snapshot(h.instance);
-
-            refresh_all_indexes();
-            run_parallel(executor, evals);
-            solve_stratum(executor, evals);
-        }
-    }
-
-  private:
-    void solve_stratum(ThreadExecutor &executor,
-                       const std::vector<size_t> &evals) {
-        PassGraph graph;
-        build_pass_graph(graph, evals);
-        bool changed = false;
-        for (size_t p = 0; p < predicates.size(); ++p) {
-            auto &predicate = predicates[p];
-            const bool advanced = predicate.step(predicate.instance);
-            graph.changed[registered_pred_ids[p]][0] = advanced;
-            changed = changed || advanced;
-            predicate.snapshot(predicate.instance);
-        }
-        refresh_all_indexes();
-        while (changed) {
-            executor.run(graph.tasks);
-            changed = false;
-
-            // Move the accumulated outputs from the next round
-            // down into the current round
-            for (auto &state : graph.changed) {
-                state[0] = state[2];
-                state[1] = state[2] = 0;
-                changed = changed || state[0];
-            }
-        }
-    }
-
-  public:
+    std::unordered_map<const void *, std::size_t> pred_to_idx;
+    std::size_t next_idx = 0;
+    std::vector<std::vector<DepEdge>> dep_edges;
+    std::vector<RuleEntry> rules;
+    std::vector<std::size_t> eval_head_idx;
+    std::vector<FlushEntry> flush_entries;
+    std::set<const void *> flush_set;
 };
 
-template <typename V, size_t N> struct Predicate {
-    using TupleT = std::array<V, N>;
-
-    // var.stable holds the current facts
-    // var.recent_data holds new facts discovered in the last iteration
-    // var.to_add holds newly produced facts during the iteration
-    df::Variable<TupleT> var;
-    mutable std::shared_ptr<std::mutex> insertion_guard =
-        std::make_shared<std::mutex>();
-
-    // Provide a default constructor so Predicate can be used as a free query
-    // body
-    Predicate() = default;
-    Predicate(Datalog &dl) { dl.register_predicate(this); }
-
-    void insert(df::Relation<TupleT> rel) {
-        if (rel.empty())
-            return;
-        std::lock_guard lock(*insertion_guard);
-        var.to_add.push_back(std::move(rel));
-    }
-
-    // Promote the new facts from the last iteration
-    // into var.stable
-    void snapshot() {
-        if (var.recent_data.empty())
-            return;
-        df::Relation<TupleT> incoming{
-            std::vector<TupleT>(var.recent_data.elements)};
-        while (!var.stable.empty() &&
-               var.stable.back().size() <= 8 * incoming.size()) {
-            auto last = std::move(var.stable.back());
-            var.stable.pop_back();
-            incoming = std::move(incoming).merge(std::move(last));
-        }
-        var.stable.push_back(std::move(incoming));
-    }
-
-    bool stable_contains(const TupleT &t) const {
-        for (const auto &batch : var.stable)
-            if (batch.binary_search(t).has_value())
-                return true;
-        return false;
-    }
-
-    // Deduplicate the newly produced facts and promote them
-    // into to recent_data
-    bool step() {
-        std::lock_guard lock(*insertion_guard);
-        var.recent_data = {};
-        if (var.to_add.empty())
-            return false;
-
-        // Pairwise merge
-        while (var.to_add.size() > 1) {
-            size_t write = 0;
-            for(size_t read = 0; read + 1 < var.to_add.size(); read += 2) {
-                var.to_add[write] = std::move(var.to_add[read]).merge(
-                    std::move(var.to_add[read + 1]));
-                    write += 1;
-            }
-
-            if (var.to_add.size() % 2 != 0) {
-                // merge odd leftovers
-                var.to_add[write] = std::move(var.to_add.back());
-                write += 1;
-            }
-            var.to_add.resize(write);
-        }
-
-        df::Relation<TupleT> incoming = std::move(var.to_add.front());
-        var.to_add.clear();
-
-        while (!var.to_add.empty()) {
-            incoming = std::move(incoming).merge(std::move(var.to_add.back()));
-            var.to_add.pop_back();
-        }
-        df::dedup_against(incoming, var.stable);
-        if (incoming.empty())
-            return false;
-        var.recent_data = std::move(incoming);
-        return true;
-    }
-
-    void commit() {
-        step();
-        snapshot();
-    }
-
-    template <int... Ids> auto operator()(Var<Ids>...) {
-        static_assert(sizeof...(Ids) == N,
-                      "wrong number of variables for this predicate's arity");
-        return Term<Predicate, Var<Ids>...>{this};
-    }
-
-    // Non-destructively return the result facts
-    std::vector<TupleT> peek() const {
-        std::vector<TupleT> result;
-        var.for_each_stable_set([&](std::span<const TupleT> batch) {
-            result.insert(result.end(), batch.begin(), batch.end());
-        });
-        std::sort(result.begin(), result.end());
-        return result;
-    }
-
-    // Destructively return the result facts
-    std::vector<TupleT> extract() { return std::move(var).complete().elements; }
-};
-
-// Convert a directed relation into an undirected relation
-// by generating the inverse edge
-template <typename V> void Datalog::make_symmetric(Predicate<V, 2> &pred) {
-    Var<0> x;
-    Var<1> y;
-    add_rule(pred(y, x) <= pred(x, y));
+template <class V, std::size_t N>
+Predicate<V, N>::Predicate(Datalog &dl) {
+    dl.register_predicate(this, &Predicate::flush_impl);
 }
 
-template <int... Cols, typename V, size_t N>
+template <class V> void Datalog::make_symmetric(Predicate<V, 2> &pred) {
+    add_rule(pred(Var<1>{}, Var<0>{}) <= pred(Var<0>{}, Var<1>{}));
+}
+
+template <int... Cols, class V, std::size_t N>
     requires(sizeof...(Cols) == N)
-void Datalog::make_reindexed(Predicate<V, N> &source, Predicate<V, N> &target) {
-    [&]<size_t... Js>(std::index_sequence<Js...>) {
-        add_rule(target(Var<Cols>{}...) <= source(Var<(int)Js>{}...));
+void Datalog::make_reindexed(Predicate<V, N> &source,
+                             Predicate<V, N> &target) {
+    [&]<std::size_t... Js>(std::index_sequence<Js...>) {
+        add_rule(target(Var<Cols>{}...) <= source(Var<static_cast<int>(Js)>{}...));
     }(std::make_index_sequence<N>{});
 }
 
-// Quick convenience wrappers to allow constant literals
-// without boilerplate
-template <typename V, size_t N>
-auto &Const(std::vector<std::array<V, N>> data) {
+template <class V, std::size_t N>
+Predicate<V, N> &Const(std::vector<std::array<V, N>> data) {
     using Entry = std::pair<std::vector<std::array<V, N>>, Predicate<V, N>>;
     static std::vector<std::unique_ptr<Entry>> cache;
 
-    for (auto &entry : cache) {
-        if (entry->first == data) {
+    for (auto &entry : cache)
+        if (entry->first == data)
             return entry->second;
-        }
-    }
 
-    auto &new_entry =
-        *cache.emplace_back(std::make_unique<Entry>(data, Predicate<V, N>{}));
-
-    new_entry.second.insert(
-        df::Relation<std::array<V, N>>::from_vec(std::move(data)));
-    new_entry.second.commit();
-
-    return new_entry.second;
+    auto &created =
+        *cache.emplace_back(std::make_unique<Entry>(std::move(data),
+                                                   Predicate<V, N>{}));
+    created.second.insert(df::Relation<std::array<V, N>>::from_vec(
+        std::vector<std::array<V, N>>(created.first)));
+    return created.second;
 }
 
-template <typename V> auto &Const(std::initializer_list<V> values) {
+template <class V> Predicate<V, 1> &Const(std::initializer_list<V> values) {
     std::vector<std::array<V, 1>> data;
     data.reserve(values.size());
-
-    for (const auto &v : values) {
-        data.push_back({v});
-    }
-
+    for (const auto &value : values)
+        data.push_back({value});
     return Const<V, 1>(std::move(data));
 }
 
-} // namespace df::datalog
+}
