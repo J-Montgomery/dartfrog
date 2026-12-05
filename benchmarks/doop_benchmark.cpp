@@ -383,7 +383,7 @@ std::array<size_t, 3> run_dartfrog_doop(const DoopData &data, StringInterner &in
 
         DL_RULE(dl, (s, t), subtype_of_different(s, t) <=
                     subtype_of(s, t),
-                    df::datalog::where<s, t>([](int32_t a, int32_t b) { return a != b; }));
+                    s != t);
 
     // MainMethodDeclaration.
     const int32_t mainNameId = interner.intern("main");
@@ -400,11 +400,9 @@ std::array<size_t, 3> run_dartfrog_doop(const DoopData &data, StringInterner &in
             main_class(type), method_declaringtype_p(method, type),
             method_simplename_p(method, sn), method_descriptor_p(method, desc),
             public_method_p(method), static_method_p(method),
-            df::datalog::where<method>([excl1, excl2, excl3](int32_t m) {
-                return m != excl1 && m != excl2 && m != excl3;
-            }),
-            df::datalog::where<sn>([mainNameId](int32_t s) { return s == mainNameId; }),
-            df::datalog::where<desc>([mainDescId](int32_t d) { return d == mainDescId; }));
+            NonMember(method, {excl1, excl2, excl3}),
+            sn == mainNameId,
+            desc == mainDescId);
 
     Predicate<int32_t, 3> formal_param_p(dl);
     Predicate<int32_t, 3> actual_param_p(dl);
@@ -548,8 +546,8 @@ std::array<size_t, 3> run_dartfrog_doop(const DoopData &data, StringInterner &in
 
       DL_RULE(dl, (s, d, type, method), class_initializer(type, method) <=
                   method_implemented(s, d, type, method),
-                  df::datalog::where<s>([clinitId](int32_t v) { return v == clinitId; }),
-                  df::datalog::where<d>([voidParenId](int32_t v) { return v == voidParenId; }));
+                  s == clinitId,
+                  d == voidParenId);
     // InitializedClass(?super) :- InitializedClass(?class), DirectSuperclass(?class, ?super).
 
       DL_RULE(dl, (super, klass), initialized_class(super) <=

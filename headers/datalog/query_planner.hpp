@@ -160,6 +160,10 @@ template <typename Func, int... VarIds>
 struct IsExpressionFilter<ExpressionFilter<Func, VarIds...>>
     : std::true_type {};
 
+template <typename T> struct IsCompare : std::false_type {};
+template <Cmp Op, typename A, typename B>
+struct IsCompare<Compare<Op, A, B>> : std::true_type {};
+
 /* Aggregates */
 
 template <typename T> struct IsAggregateFilter : std::false_type {};
@@ -242,6 +246,18 @@ struct filter_traits<Compare<Op, Var<A>, Var<B>>> {
     static constexpr std::array<int, 2> VarIds = {A, B};
     static constexpr Cmp Operation = Op;
 };
+template <Cmp Op, int A, class T>
+    requires(!IsVarV<T>)
+struct filter_traits<Compare<Op, Var<A>, T>> {
+    static constexpr std::array<int, 1> VarIds = {A};
+    static constexpr Cmp Operation = Op;
+};
+template <int A, class T> struct filter_traits<Member<A, T>> {
+    static constexpr std::array<int, 1> VarIds = {A};
+};
+template <int A, class T> struct filter_traits<NonMember<A, T>> {
+    static constexpr std::array<int, 1> VarIds = {A};
+};
 
 template <size_t NumVars, size_t N>
 constexpr bool vars_bound(const std::array<int, N> &ids) {
@@ -279,7 +295,8 @@ constexpr bool validate_filter_vars() {
 }
 
 
-template <Cmp Op, typename T> constexpr bool cmp_apply(const T &x, const T &y) {
+template <Cmp Op, typename X, typename Y>
+constexpr bool cmp_apply(const X &x, const Y &y) {
     if constexpr (Op == Cmp::Lt)
         return x < y;
     else if constexpr (Op == Cmp::Le)
@@ -682,10 +699,29 @@ struct QueryPlanner {
             for (size_t i = 0; i < ids.size(); i++)
                 key[i] = tuple[var_positions[ids[i]]];
             return !std::get<F>(filters).pred->stable_contains(key);
+        } else if constexpr (IsMemberV<Filt> || IsNonMemberV<Filt>) {
+            constexpr auto ids = filter_traits<Filt>::VarIds;
+            const auto &filt = std::get<F>(filters);
+            const V &value = tuple[var_positions[ids[0]]];
+            bool found = false;
+            for (const auto &candidate : filt.values) {
+                if (value == static_cast<V>(candidate)) {
+                    found = true;
+                    break;
+                }
+            }
+            return IsMemberV<Filt> ? found : !found;
         } else {
             constexpr auto ids = filter_traits<Filt>::VarIds;
-            return cmp_apply<filter_traits<Filt>::Operation>(
-                tuple[var_positions[ids[0]]], tuple[var_positions[ids[1]]]);
+            if constexpr (ids.size() == 2) {
+                return cmp_apply<filter_traits<Filt>::Operation>(
+                    tuple[var_positions[ids[0]]],
+                    tuple[var_positions[ids[1]]]);
+            } else {
+                return cmp_apply<filter_traits<Filt>::Operation>(
+                    tuple[var_positions[ids[0]]],
+                    static_cast<V>(std::get<F>(filters).b));
+            }
         }
     }
 

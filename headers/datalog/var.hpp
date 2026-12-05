@@ -1,9 +1,12 @@
 #pragma once
 
+#include <array>
 #include <cstddef>
+#include <initializer_list>
 #include <tuple>
 #include <type_traits>
 #include <utility>
+#include <vector>
 
 namespace df::datalog {
 
@@ -115,6 +118,67 @@ template <int A, int B> auto operator!=(Var<A> a, Var<B> b) {
 template <int A, int B> auto operator==(Var<A> a, Var<B> b) {
     return Compare<Cmp::Eq, Var<A>, Var<B>>{a, b};
 }
+
+template <int A, class R>
+    requires(!IsVarV<std::remove_cvref_t<R>>)
+auto operator<(Var<A> a, const R &b) {
+    return Compare<Cmp::Lt, Var<A>, std::decay_t<decltype(b)>>{a, b};
+}
+template <int A, class R>
+    requires(!IsVarV<std::remove_cvref_t<R>>)
+auto operator<=(Var<A> a, const R &b) {
+    return Compare<Cmp::Le, Var<A>, std::decay_t<decltype(b)>>{a, b};
+}
+template <int A, class R>
+    requires(!IsVarV<std::remove_cvref_t<R>>)
+auto operator>(Var<A> a, const R &b) {
+    return Compare<Cmp::Gt, Var<A>, std::decay_t<decltype(b)>>{a, b};
+}
+template <int A, class R>
+    requires(!IsVarV<std::remove_cvref_t<R>>)
+auto operator>=(Var<A> a, const R &b) {
+    return Compare<Cmp::Ge, Var<A>, std::decay_t<decltype(b)>>{a, b};
+}
+template <int A, class R>
+    requires(!IsVarV<std::remove_cvref_t<R>>)
+auto operator!=(Var<A> a, const R &b) {
+    return Compare<Cmp::Ne, Var<A>, std::decay_t<decltype(b)>>{a, b};
+}
+template <int A, class R>
+    requires(!IsVarV<std::remove_cvref_t<R>>)
+auto operator==(Var<A> a, const R &b) {
+    return Compare<Cmp::Eq, Var<A>, std::decay_t<decltype(b)>>{a, b};
+}
+
+template <int A, class T> struct Member {
+    Var<A> var;
+    std::vector<T> values;
+
+    Member(Var<A> v, std::initializer_list<T> vals)
+        : var(v), values(vals) {}
+};
+template <int A, class T>
+Member(Var<A>, std::initializer_list<T>) -> Member<A, T>;
+
+template <int A, class T> struct NonMember {
+    Var<A> var;
+    std::vector<T> values;
+
+    NonMember(Var<A> v, std::initializer_list<T> vals)
+        : var(v), values(vals) {}
+};
+template <int A, class T>
+NonMember(Var<A>, std::initializer_list<T>) -> NonMember<A, T>;
+
+template <class T> struct IsMember : std::false_type {};
+template <int A, class T> struct IsMember<Member<A, T>> : std::true_type {};
+template <class T> inline constexpr bool IsMemberV = IsMember<T>::value;
+
+template <class T> struct IsNonMember : std::false_type {};
+template <int A, class T>
+struct IsNonMember<NonMember<A, T>> : std::true_type {};
+template <class T>
+inline constexpr bool IsNonMemberV = IsNonMember<T>::value;
 
 template <typename PosTuple, typename FilterTuple> struct Conjunction {
     PosTuple pos;
