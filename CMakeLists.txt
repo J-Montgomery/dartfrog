@@ -158,10 +158,17 @@ set(BENCHMARK_SCRIPT_DIR "${CMAKE_CURRENT_SOURCE_DIR}/benchmarks")
 set(UNZIPPED_INPUT_DIR "${CMAKE_CURRENT_BINARY_DIR}/input")
 
 function(unzip_benchmark_input ZIP_NAME OUTPUT_SUBDIR)
-    add_custom_target(unzip_${ZIP_NAME} ALL
-        COMMAND ${CMAKE_COMMAND} -E make_directory "${UNZIPPED_INPUT_DIR}" && unzip -o "${CMAKE_CURRENT_SOURCE_DIR}/input/${ZIP_NAME}.zip" -d "${UNZIPPED_INPUT_DIR}"
+    set(STAMP "${CMAKE_CURRENT_BINARY_DIR}/.unzip_${ZIP_NAME}.stamp")
+    add_custom_command(
+        OUTPUT "${STAMP}"
+        COMMAND ${CMAKE_COMMAND} -E make_directory "${UNZIPPED_INPUT_DIR}"
+        COMMAND unzip -o "${CMAKE_CURRENT_SOURCE_DIR}/input/${ZIP_NAME}.zip" -d "${UNZIPPED_INPUT_DIR}"
+        COMMAND ${CMAKE_COMMAND} -E touch "${STAMP}"
+        DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/input/${ZIP_NAME}.zip"
         COMMENT "Extracting ${ZIP_NAME} benchmark inputs"
+        VERBATIM
     )
+    add_custom_target(unzip_${ZIP_NAME} ALL DEPENDS "${STAMP}")
 endfunction()
 
 unzip_benchmark_input(doop doop)

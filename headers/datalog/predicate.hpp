@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -250,6 +251,8 @@ template <class T> struct PredView {
     void (*for_each_matching)(void *, const int *, std::size_t, const T *,
                               const RowCallback<T> &) = nullptr;
     bool (*flush)(void *) = nullptr;
+    bool (*has_recent)(void *) = nullptr;
+    void (*for_each_recent)(void *, const RowCallback<T> &) = nullptr;
 };
 
 template <class T> struct AtomSpec {
@@ -282,6 +285,8 @@ template <class T> struct Rule {
     std::vector<BodyItem<T>> body;
     std::optional<AggregateSpec<T>> aggregate;
     std::size_t num_vars = 0;
+    std::vector<std::size_t> full_order;
+    std::vector<std::vector<std::size_t>> delta_orders;
 };
 
 template <class T, class Next>
@@ -458,20 +463,25 @@ template <class T> struct VectorHash {
 
 template <class V, std::size_t N> struct Predicate {
     using Row = std::array<V, N>;
+    using Batch = std::vector<Row>;
 
     struct Index;
 
-    std::set<Row> rows;
-    std::set<Row> pending;
+    std::vector<Batch> stable;
+    std::vector<Row> recent;
+    std::vector<Row> pending;
     mutable std::vector<std::unique_ptr<Index>> indexes;
+    mutable std::vector<V> lookup;
     mutable std::size_t version = 0;
 
     Predicate() = default;
     explicit Predicate(Datalog &dl);
     Predicate(const Predicate &other)
-        : rows(other.rows), pending(other.pending), version(other.version) {}
+        : stable(other.stable), recent(other.recent), pending(other.pending),
+          version(other.version) {}
     Predicate &operator=(const Predicate &other) {
-        rows = other.rows;
+        stable = other.stable;
+        recent = other.recent;
         pending = other.pending;
         version = other.version;
         indexes.clear();
@@ -487,49 +497,174 @@ template <class V, std::size_t N> struct Predicate {
             &Predicate::for_each_row_impl,
             &Predicate::add_row_impl,
             &Predicate::for_each_matching_impl,
-            &Predicate::flush_impl};
+            &Predicate::flush_impl,
+            &Predicate::has_recent_impl,
+            &Predicate::for_each_recent_impl};
+    }
+
+    struct Index {
+        std::vector<int> cols;
+        std::unordered_map<std::vector<V>, std::vector<const Row *>,
+                           VectorHash<V>>
+            map;
+        std::vector<V> scratch;
+        std::size_t built = static_cast<std::size_t>(-1);
+    };
+
+    static void index_row(Index &index, const Row &row) {
+        auto &key = index.scratch;
+        key.clear();
+        for (int col : index.cols)
+            key.push_back(row[static_cast<std::size_t>(col)]);
+        index.map[key].push_back(&row);
+    }
+
+    void rebuild_index(Index &index) const {
+        index.map.clear();
+        auto &key = index.scratch;
+        key.reserve(index.cols.size());
+        for (const auto &batch : stable) {
+            for (const auto &row : batch) {
+                key.clear();
+                for (int col : index.cols)
+                    key.push_back(row[static_cast<std::size_t>(col)]);
+                index.map[key].push_back(&row);
+            }
+        }
+        index.built = version;
+    }
+
+    void append_to_indexes(const std::vector<const Row *> &added,
+                           std::size_t old_version) {
+        for (const auto &index : indexes) {
+            if (index->built != old_version)
+                continue;
+            for (const Row *row : added)
+                index_row(*index, *row);
+            index->built = version;
+        }
+    }
+
+    bool stable_contains(const Row &row) const {
+        for (const auto &batch : stable)
+            if (std::binary_search(batch.begin(), batch.end(), row))
+                return true;
+        return false;
+    }
+
+    void dedup_stable(std::vector<Row> &incoming) const {
+        if (stable.empty() || incoming.empty())
+            return;
+        std::size_t stable_size = 0;
+        std::size_t binary_cost = 0;
+        for (const auto &batch : stable) {
+            stable_size += batch.size();
+            if (!batch.empty())
+                binary_cost += incoming.size() *
+                               std::bit_width(batch.size());
+        }
+        if (binary_cost < stable_size) {
+            std::erase_if(incoming, [&](const Row &row) {
+                for (const auto &batch : stable)
+                    if (std::binary_search(batch.begin(), batch.end(), row))
+                        return true;
+                return false;
+            });
+            return;
+        }
+        std::vector<std::size_t> pos(stable.size(), 0);
+        const Row &first = incoming.front();
+        for (std::size_t i = 0; i < stable.size(); ++i)
+            pos[i] = static_cast<std::size_t>(
+                std::lower_bound(stable[i].begin(), stable[i].end(), first) -
+                stable[i].begin());
+        std::erase_if(incoming, [&](const Row &row) {
+            for (std::size_t i = 0; i < stable.size(); ++i) {
+                const auto &batch = stable[i];
+                while (pos[i] < batch.size() && batch[pos[i]] < row)
+                    ++pos[i];
+                if (pos[i] < batch.size() && batch[pos[i]] == row)
+                    return true;
+            }
+            return false;
+        });
+    }
+
+    std::vector<const Row *> append_batch(std::vector<Row> &&batch) {
+        stable.push_back(std::move(batch));
+        const auto &stored = stable.back();
+        std::vector<const Row *> added;
+        added.reserve(stored.size());
+        for (const auto &row : stored)
+            added.push_back(&row);
+        return added;
     }
 
     void insert(df::Relation<Row> rel) {
-        const std::size_t before = rows.size();
-        rows.insert(rel.begin(), rel.end());
-        if (rows.size() != before)
-            ++version;
+        auto &incoming = rel.elements;
+        std::sort(incoming.begin(), incoming.end());
+        incoming.erase(std::unique(incoming.begin(), incoming.end()),
+                       incoming.end());
+        dedup_stable(incoming);
+        if (incoming.empty())
+            return;
+        const std::size_t old_version = version;
+        ++version;
+        auto added = append_batch(std::move(incoming));
+        append_to_indexes(added, old_version);
     }
 
     bool add(const Row &row) {
-        if (!rows.insert(row).second)
+        if (stable_contains(row))
             return false;
+        std::vector<Row> batch{row};
+        const std::size_t old_version = version;
         ++version;
+        auto added = append_batch(std::move(batch));
+        append_to_indexes(added, old_version);
         return true;
     }
 
     bool stage(const Row &row) {
-        if (rows.contains(row))
-            return false;
-        return pending.insert(row).second;
+        pending.push_back(row);
+        return true;
     }
 
     static bool flush_impl(void *obj) {
         auto *self = static_cast<Predicate *>(obj);
+        self->recent.clear();
         if (self->pending.empty())
             return false;
-        const std::size_t before = self->rows.size();
-        for (const auto &row : self->pending)
-            self->rows.insert(row);
-        self->pending.clear();
-        if (self->rows.size() == before)
+        auto &pending = self->pending;
+        std::sort(pending.begin(), pending.end());
+        pending.erase(std::unique(pending.begin(), pending.end()),
+                      pending.end());
+        self->dedup_stable(pending);
+        if (pending.empty())
             return false;
+        const std::size_t old_version = self->version;
         ++self->version;
+        auto added = self->append_batch(std::move(pending));
+        pending.clear();
+        self->recent.reserve(added.size());
+        for (const Row *row : added)
+            self->recent.push_back(*row);
+        self->append_to_indexes(added, old_version);
         return true;
     }
 
     void commit() {}
 
-    bool stable_contains(const Row &row) const { return rows.contains(row); }
-
     std::vector<Row> peek() const {
-        return std::vector<Row>(rows.begin(), rows.end());
+        std::vector<Row> result;
+        std::size_t total = 0;
+        for (const auto &batch : stable)
+            total += batch.size();
+        result.reserve(total);
+        for (const auto &batch : stable)
+            result.insert(result.end(), batch.begin(), batch.end());
+        std::sort(result.begin(), result.end());
+        return result;
     }
 
     std::vector<Row> extract() const { return peek(); }
@@ -538,14 +673,6 @@ template <class V, std::size_t N> struct Predicate {
         static_assert(sizeof...(Args) == N);
         return Atom<V, N>{view(), {make_term<V>(args)...}, false};
     }
-
-    struct Index {
-        std::vector<int> cols;
-        std::unordered_map<std::vector<V>, std::vector<const Row *>,
-                           VectorHash<V>>
-            map;
-        std::size_t built = static_cast<std::size_t>(-1);
-    };
 
     Index &ensure_index(const int *cols, std::size_t ncols) const {
         Index *found = nullptr;
@@ -562,24 +689,16 @@ template <class V, std::size_t N> struct Predicate {
             found = created.get();
             indexes.push_back(std::move(created));
         }
-        if (found->built != version) {
-            found->map.clear();
-            for (const auto &row : rows) {
-                std::vector<V> key;
-                key.reserve(ncols);
-                for (std::size_t i = 0; i < ncols; ++i)
-                    key.push_back(row[static_cast<std::size_t>(cols[i])]);
-                found->map[std::move(key)].push_back(&row);
-            }
-            found->built = version;
-        }
+        if (found->built != version)
+            rebuild_index(*found);
         return *found;
     }
 
     static void for_each_row_impl(void *obj, const RowCallback<V> &fn) {
         auto *self = static_cast<Predicate *>(obj);
-        for (const auto &row : self->rows)
-            fn(row.data(), N);
+        for (const auto &batch : self->stable)
+            for (const auto &row : batch)
+                fn(row.data(), N);
     }
 
     static bool add_row_impl(void *obj, const V *data, std::size_t n) {
@@ -601,12 +720,23 @@ template <class V, std::size_t N> struct Predicate {
             return;
         }
         const Index &index = self->ensure_index(cols, ncols);
-        std::vector<V> lookup(key, key + ncols);
+        auto &lookup = self->lookup;
+        lookup.assign(key, key + ncols);
         auto it = index.map.find(lookup);
         if (it == index.map.end())
             return;
         for (const Row *row : it->second)
             fn(row->data(), N);
+    }
+
+    static bool has_recent_impl(void *obj) {
+        return !static_cast<Predicate *>(obj)->recent.empty();
+    }
+
+    static void for_each_recent_impl(void *obj, const RowCallback<V> &fn) {
+        auto *self = static_cast<Predicate *>(obj);
+        for (const auto &row : self->recent)
+            fn(row.data(), N);
     }
 };
 
@@ -618,21 +748,36 @@ template <class T, class A> Term<T> make_term(const A &arg) {
 }
 
 template <class T>
-bool unify_terms(const std::vector<Term<T>> &terms, const T *row,
-                 std::size_t n, Env<T> &env) {
+void rollback(Env<T> &env, std::vector<int> &trail, std::size_t mark) {
+    while (trail.size() > mark) {
+        env[trail.back()].reset();
+        trail.pop_back();
+    }
+}
+
+template <class T>
+bool bind_terms(const std::vector<Term<T>> &terms, const T *row, std::size_t n,
+                Env<T> &env, std::vector<int> &trail) {
     if (terms.size() != n)
         return false;
+    const std::size_t mark = trail.size();
     for (std::size_t c = 0; c < n; ++c) {
         if (const auto *var = std::get_if<VarRef>(&terms[c])) {
-            if (var->id < 0 || static_cast<std::size_t>(var->id) >= env.size())
+            if (var->id < 0 || static_cast<std::size_t>(var->id) >= env.size()) {
+                rollback(env, trail, mark);
                 return false;
+            }
             if (env[var->id]) {
-                if (*env[var->id] != row[c])
+                if (*env[var->id] != row[c]) {
+                    rollback(env, trail, mark);
                     return false;
+                }
             } else {
                 env[var->id] = row[c];
+                trail.push_back(var->id);
             }
         } else if (std::get<T>(terms[c]) != row[c]) {
+            rollback(env, trail, mark);
             return false;
         }
     }
@@ -657,30 +802,52 @@ void build_key(const AtomSpec<T> &spec, const Env<T> &env,
 }
 
 template <class T, class Emit>
-void walk_body(const Rule<T> &rule, std::size_t item, Env<T> &env,
-               const Emit &emit) {
-    if (item == rule.body.size()) {
+void walk_body(const Rule<T> &rule, const std::vector<std::size_t> &order,
+               std::size_t step, Env<T> &env, std::vector<int> &trail,
+               std::vector<std::vector<int>> &cols_stack,
+               std::vector<std::vector<T>> &key_stack, std::size_t source,
+               bool delta, const Emit &emit) {
+    if (step == order.size()) {
         emit(env);
         return;
     }
+    const std::size_t item = order[step];
 
     std::visit(
         [&](const auto &entry) {
             using E = std::remove_cvref_t<decltype(entry)>;
             if constexpr (std::is_same_v<E, PosAtom<T>>) {
-                std::vector<int> cols;
-                std::vector<T> key;
+                if (delta && item == source) {
+                    entry.spec.view.for_each_recent(
+                        entry.spec.view.obj,
+                        [&](const T *row, std::size_t n) {
+                            const std::size_t mark = trail.size();
+                            if (bind_terms(entry.spec.terms, row, n, env, trail))
+                                walk_body(rule, order, step + 1, env, trail, cols_stack,
+                                          key_stack, source, delta, emit);
+                            rollback(env, trail, mark);
+                        });
+                    return;
+                }
+                auto &cols = cols_stack[step];
+                auto &key = key_stack[step];
+                cols.clear();
+                key.clear();
                 build_key(entry.spec, env, cols, key);
                 entry.spec.view.for_each_matching(
                     entry.spec.view.obj, cols.data(), cols.size(), key.data(),
                     [&](const T *row, std::size_t n) {
-                        Env<T> next = env;
-                        if (unify_terms(entry.spec.terms, row, n, next))
-                            walk_body(rule, item + 1, next, emit);
+                        const std::size_t mark = trail.size();
+                        if (bind_terms(entry.spec.terms, row, n, env, trail))
+                            walk_body(rule, order, step + 1, env, trail, cols_stack,
+                                      key_stack, source, delta, emit);
+                        rollback(env, trail, mark);
                     });
             } else if constexpr (std::is_same_v<E, NegAtom<T>>) {
-                std::vector<int> cols;
-                std::vector<T> key;
+                auto &cols = cols_stack[step];
+                auto &key = key_stack[step];
+                cols.clear();
+                key.clear();
                 build_key(entry.spec, env, cols, key);
                 bool matched = false;
                 entry.spec.view.for_each_matching(
@@ -688,29 +855,32 @@ void walk_body(const Rule<T> &rule, std::size_t item, Env<T> &env,
                     [&](const T *row, std::size_t n) {
                         if (matched)
                             return;
-                        Env<T> next = env;
-                        if (unify_terms(entry.spec.terms, row, n, next))
+                        const std::size_t mark = trail.size();
+                        if (bind_terms(entry.spec.terms, row, n, env, trail))
                             matched = true;
+                        rollback(env, trail, mark);
                     });
                 if (!matched)
-                    walk_body(rule, item + 1, env, emit);
+                    walk_body(rule, order, step + 1, env, trail, cols_stack,
+                              key_stack, source, delta, emit);
             } else if constexpr (std::is_same_v<E, CompareItem>) {
                 if (entry.template check<T>(env))
-                    walk_body(rule, item + 1, env, emit);
+                    walk_body(rule, order, step + 1, env, trail, cols_stack,
+                              key_stack, source, delta, emit);
             } else {
                 if (entry.check(env))
-                    walk_body(rule, item + 1, env, emit);
+                    walk_body(rule, order, step + 1, env, trail, cols_stack,
+                              key_stack, source, delta, emit);
             }
         },
         rule.body[item]);
 }
 
 template <class T>
-bool emit_heads(const Rule<T> &rule, const Env<T> &env) {
+bool emit_heads(const Rule<T> &rule, const Env<T> &env, std::vector<T> &out) {
     bool added = false;
     for (const auto &head : rule.heads) {
-        std::vector<T> out;
-        out.reserve(head.terms.size());
+        out.clear();
         bool complete = true;
         for (const auto &term : head.terms) {
             if (const auto *var = std::get_if<VarRef>(&term)) {
@@ -739,13 +909,20 @@ template <class T> std::vector<T> full_row(const Env<T> &env) {
     return row;
 }
 
-template <class T> bool eval_rule(const Rule<T> &rule) {
+template <class T> bool eval_rule(const Rule<T> &rule, bool delta) {
     bool added = false;
     Env<T> root(rule.num_vars);
+    std::vector<int> trail;
+    trail.reserve(rule.num_vars);
+    std::vector<T> head_out;
+    head_out.reserve(8);
+    std::vector<std::vector<int>> cols_stack(rule.body.size());
+    std::vector<std::vector<T>> key_stack(rule.body.size());
 
     if (rule.aggregate) {
         std::map<std::vector<T>, std::vector<std::vector<T>>> groups;
-        walk_body(rule, 0, root, [&](const Env<T> &env) {
+        walk_body(rule, rule.full_order, 0, root, trail, cols_stack,
+                  key_stack, 0, false, [&](const Env<T> &env) {
             std::vector<T> key;
             key.reserve(rule.aggregate->group_vars.size());
             for (int var : rule.aggregate->group_vars)
@@ -764,14 +941,27 @@ template <class T> bool eval_rule(const Rule<T> &rule) {
             if (rule.aggregate->out_var >= 0 &&
                 static_cast<std::size_t>(rule.aggregate->out_var) < out.size())
                 out[rule.aggregate->out_var] = value;
-            added |= emit_heads(rule, out);
+            added |= emit_heads(rule, out, head_out);
         }
         return added;
     }
 
-    walk_body(rule, 0, root, [&](const Env<T> &env) {
-        added |= emit_heads(rule, env);
-    });
+    auto emit = [&](const Env<T> &env) {
+        added |= emit_heads(rule, env, head_out);
+    };
+    if (!delta) {
+        walk_body(rule, rule.full_order, 0, root, trail, cols_stack,
+                  key_stack, 0, false, emit);
+        return added;
+    }
+
+    for (std::size_t i = 0; i < rule.body.size(); ++i) {
+        const auto *atom = std::get_if<PosAtom<T>>(&rule.body[i]);
+        if (atom == nullptr || !atom->spec.view.has_recent(atom->spec.view.obj))
+            continue;
+        walk_body(rule, rule.delta_orders[i], 0, root, trail, cols_stack,
+                  key_stack, i, true, emit);
+    }
     return added;
 }
 
@@ -780,6 +970,131 @@ void note_term_vars(const AtomSpec<T> &spec, int &max_var) {
     for (const auto &term : spec.terms)
         if (const auto *var = std::get_if<VarRef>(&term))
             max_var = std::max(max_var, var->id);
+}
+
+template <class T>
+void note_spec_vars(const AtomSpec<T> &spec, std::vector<char> &bound) {
+    for (const auto &term : spec.terms)
+        if (const auto *var = std::get_if<VarRef>(&term))
+            if (var->id >= 0 && static_cast<std::size_t>(var->id) < bound.size())
+                bound[var->id] = 1;
+}
+
+inline bool var_is_bound(int id, const std::vector<char> &bound) {
+    return id < 0 || (static_cast<std::size_t>(id) < bound.size() && bound[id]);
+}
+
+template <class T>
+bool item_is_ready(const BodyItem<T> &item, const std::vector<char> &bound) {
+    return std::visit(
+        [&](const auto &entry) {
+            using E = std::remove_cvref_t<decltype(entry)>;
+            if constexpr (std::is_same_v<E, PosAtom<T>>) {
+                return false;
+            } else if constexpr (std::is_same_v<E, NegAtom<T>>) {
+                for (const auto &term : entry.spec.terms)
+                    if (const auto *var = std::get_if<VarRef>(&term))
+                        if (!var_is_bound(var->id, bound))
+                            return false;
+                return true;
+            } else if constexpr (std::is_same_v<E, BinOp<T>>) {
+                return var_is_bound(entry.lhs, bound) &&
+                       var_is_bound(entry.rhs_var, bound);
+            } else if constexpr (std::is_same_v<E, LambdaGuard<T>>) {
+                return var_is_bound(entry.var, bound);
+            } else if constexpr (std::is_same_v<E, ExprGuard<T>>) {
+                for (int id : entry.ids)
+                    if (!var_is_bound(id, bound))
+                        return false;
+                return true;
+            } else if constexpr (std::is_same_v<E, CompareItem>) {
+                return var_is_bound(entry.a, bound) &&
+                       var_is_bound(entry.b, bound);
+            }
+            return false;
+        },
+        item);
+}
+
+template <class T>
+int positive_score(const AtomSpec<T> &spec, const std::vector<char> &bound) {
+    int score = 0;
+    for (const auto &term : spec.terms)
+        if (const auto *var = std::get_if<VarRef>(&term))
+            if (var_is_bound(var->id, bound) && var->id >= 0)
+                ++score;
+    return score;
+}
+
+template <class T>
+std::vector<std::size_t> build_order(const Rule<T> &rule, std::size_t source,
+                                     bool has_source) {
+    std::vector<char> bound(rule.num_vars, 0);
+    std::vector<char> used(rule.body.size(), 0);
+    std::vector<std::size_t> order;
+    order.reserve(rule.body.size());
+
+    if (has_source) {
+        order.push_back(source);
+        used[source] = 1;
+        if (const auto *atom = std::get_if<PosAtom<T>>(&rule.body[source]))
+            note_spec_vars(atom->spec, bound);
+    }
+
+    while (order.size() < rule.body.size()) {
+        bool added = false;
+        for (std::size_t i = 0; i < rule.body.size(); ++i) {
+            if (used[i] || std::holds_alternative<PosAtom<T>>(rule.body[i]))
+                continue;
+            if (item_is_ready(rule.body[i], bound)) {
+                order.push_back(i);
+                used[i] = 1;
+                added = true;
+            }
+        }
+        if (added)
+            continue;
+
+        int best = -1;
+        int best_score = -1;
+        for (std::size_t i = 0; i < rule.body.size(); ++i) {
+            if (used[i])
+                continue;
+            const auto *atom = std::get_if<PosAtom<T>>(&rule.body[i]);
+            if (atom == nullptr)
+                continue;
+            const int score = positive_score(atom->spec, bound);
+            if (score > best_score) {
+                best_score = score;
+                best = static_cast<int>(i);
+            }
+        }
+        if (best >= 0) {
+            order.push_back(static_cast<std::size_t>(best));
+            used[static_cast<std::size_t>(best)] = 1;
+            note_spec_vars(
+                std::get<PosAtom<T>>(rule.body[static_cast<std::size_t>(best)])
+                    .spec,
+                bound);
+            continue;
+        }
+
+        for (std::size_t i = 0; i < rule.body.size(); ++i) {
+            if (used[i])
+                continue;
+            order.push_back(i);
+            used[i] = 1;
+        }
+    }
+    return order;
+}
+
+template <class T> void build_orders(Rule<T> &rule) {
+    rule.full_order = build_order(rule, 0, false);
+    rule.delta_orders.assign(rule.body.size(), {});
+    for (std::size_t i = 0; i < rule.body.size(); ++i)
+        if (std::holds_alternative<PosAtom<T>>(rule.body[i]))
+            rule.delta_orders[i] = build_order(rule, i, true);
 }
 
 template <class T> std::size_t compute_num_vars(const Rule<T> &rule) {
@@ -829,6 +1144,7 @@ class Datalog {
 
     template <class T> void add_rule(Rule<T> rule) {
         rule.num_vars = compute_num_vars(rule);
+        build_orders(rule);
 
         std::vector<std::size_t> head_ids;
         head_ids.reserve(rule.heads.size());
@@ -860,16 +1176,26 @@ class Datalog {
         }
 
         eval_head_idx.push_back(head_ids.empty() ? 0 : head_ids[0]);
-        rules.push_back(
-            {[r = std::move(rule)]() mutable { return eval_rule(r); }});
+        auto stored = std::make_shared<Rule<T>>(std::move(rule));
+        rules.push_back({[stored] { return eval_rule(*stored, false); },
+                         [stored] { return eval_rule(*stored, true); }});
     }
 
     void solve() {
         for (const auto &stratum : compute_strata()) {
-            bool changed = true;
+            for (const auto &entry : flush_entries)
+                entry.flush(entry.predicate);
+
+            for (std::size_t rule : stratum)
+                rules[rule].full();
+
+            bool changed = false;
+            for (const auto &entry : flush_entries)
+                changed = entry.flush(entry.predicate) || changed;
+
             while (changed) {
                 for (std::size_t rule : stratum)
-                    rules[rule].eval();
+                    rules[rule].delta();
                 changed = false;
                 for (const auto &entry : flush_entries)
                     changed = entry.flush(entry.predicate) || changed;
@@ -890,7 +1216,8 @@ class Datalog {
     };
 
     struct RuleEntry {
-        std::function<bool()> eval;
+        std::function<bool()> full;
+        std::function<bool()> delta;
     };
 
     struct FlushEntry {
