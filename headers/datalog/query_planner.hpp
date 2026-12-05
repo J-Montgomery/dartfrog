@@ -383,6 +383,8 @@ struct QueryPlanner {
     static constexpr size_t NumVars = num_vars<Atoms>();
     static constexpr size_t NumAtoms = std::tuple_size_v<Atoms>;
     static constexpr size_t NumHeads = std::tuple_size_v<HeadTuple>;
+    static constexpr auto VarOrder = make_order<Atoms>(0);
+    static constexpr auto VarPositions = invert<NumVars>(VarOrder);
 
     template <size_t H> using HeadAt = std::tuple_element_t<H, HeadTuple>;
 
@@ -414,6 +416,65 @@ struct QueryPlanner {
     template <size_t H> auto *head_pred() const {
         return std::get<H>(heads).pred;
     }
+
+    template <size_t... Hs>
+    static auto make_head_batches(std::index_sequence<Hs...>) {
+        return std::tuple<std::vector<
+            std::array<V, atom_traits<HeadAt<Hs>>::Arity>>...>{};
+    }
+    using HeadBatches = decltype(
+        make_head_batches(std::make_index_sequence<NumHeads>{}));
+
+    struct HeadEmit {
+        static constexpr size_t FlushRows = size_t{1} << 16;
+        const QueryPlanner *self;
+        HeadBatches *batches;
+
+        HeadEmit(const QueryPlanner *p, HeadBatches *b)
+            : self(p), batches(b) {
+            for_indices<NumHeads>([&]<size_t H>() {
+                std::get<H>(*batches).reserve(FlushRows);
+            });
+        }
+
+        template <size_t H> void flush() const {
+            auto &b = std::get<H>(*batches);
+            if (b.empty())
+                return;
+            constexpr size_t headArity = atom_traits<HeadAt<H>>::Arity;
+            constexpr auto headPositions = project<headArity>(
+                QueryPlanner::VarPositions,
+                atom_traits<HeadAt<H>>::VarIdsValue);
+
+            using ResultTuple = std::array<V, headArity>;
+            using ResultRelation = df::Relation<ResultTuple>;
+
+            if constexpr (is_identity_prefix(headPositions)) {
+                b.erase(std::unique(b.begin(), b.end()), b.end());
+                self->template head_pred<H>()->insert(
+                    ResultRelation::from_sorted_unique_vec(std::move(b)));
+            } else {
+                self->template head_pred<H>()->insert(
+                    ResultRelation::from_vec(std::move(b)));
+            }
+
+            b.clear();
+            b.reserve(FlushRows);
+        }
+
+        void operator()(const std::array<V, NumVars> &row) const {
+            for_indices<NumHeads>([&]<size_t H>() {
+                constexpr size_t ha = atom_traits<HeadAt<H>>::Arity;
+                constexpr auto hpos = project<ha>(
+                    QueryPlanner::VarPositions,
+                    atom_traits<HeadAt<H>>::VarIdsValue);
+                auto &b = std::get<H>(*batches);
+                b.push_back(project<ha>(row, hpos));
+                if (b.size() >= FlushRows)
+                    flush<H>();
+            });
+        }
+    };
 
     static_assert(
         [] {
@@ -485,33 +546,32 @@ struct QueryPlanner {
         });
     }
 
-    template <size_t S, size_t I>
+    template <size_t I>
     static constexpr std::array<int, atom_arities<Atoms>()[I]>
     atom_reindex_perm() {
         constexpr size_t a = atom_arities<Atoms>()[I];
         constexpr auto ids = atom_ids<Atoms>();
-        constexpr auto vp = invert<NumVars>(make_order<Atoms>(S));
 
         std::array<int, a> perm{};
         std::iota(perm.begin(), perm.end(), 0);
 
-        std::sort(perm.begin(), perm.end(),
-                  [&](int i, int j) { return vp[ids[I][i]] < vp[ids[I][j]]; });
+        std::sort(perm.begin(), perm.end(), [&](int i, int j) {
+            return VarPositions[ids[I][i]] < VarPositions[ids[I][j]];
+        });
 
         return perm;
     }
 
-    template <size_t S> static constexpr auto atom_var_table() {
+    static constexpr auto atom_var_table() {
         constexpr auto ids = atom_ids<Atoms>();
         constexpr auto arities = atom_arities<Atoms>();
-        constexpr auto vp = invert<NumVars>(make_order<Atoms>(S));
         std::array<std::array<int, MaxArity>, NumAtoms> table{};
         for (auto &row : table)
             row.fill(-1);
         for_indices<NumAtoms>([&]<size_t I>() {
-            constexpr auto perm = atom_reindex_perm<S, I>();
+            constexpr auto perm = atom_reindex_perm<I>();
             for (size_t col = 0; col < arities[I]; col++)
-                table[I][col] = vp[ids[I][perm[col]]];
+                table[I][col] = VarPositions[ids[I][perm[col]]];
         });
         return table;
     }
@@ -519,11 +579,12 @@ struct QueryPlanner {
     template <size_t S, size_t I>
     std::vector<std::span<const std::array<V, atom_arities<Atoms>()[I]>>>
     atom_spans(
-        std::span<const std::array<V, atom_arities<Atoms>()[S]>> src) const {
+        std::span<const std::array<V, atom_arities<Atoms>()[S]>>,
+        std::span<const std::array<V, atom_arities<Atoms>()[S]>> source_rows) const {
         constexpr size_t a = atom_arities<Atoms>()[I];
         std::vector<std::span<const std::array<V, a>>> spans;
         if constexpr (I == S) {
-            spans.emplace_back(src);
+            spans.emplace_back(source_rows);
         } else {
             const void *idx = index_batches[S][I];
             if (idx != nullptr) {
@@ -542,31 +603,27 @@ struct QueryPlanner {
         return spans;
     }
 
-    template <size_t S, size_t F> static constexpr size_t filter_bound() {
+    template <size_t F> static constexpr size_t filter_bound() {
         using Filt = std::tuple_element_t<F, Filters>;
         if constexpr (IsAggregateFilterV<Filt>) {
             return NumVars;
         } else {
             constexpr auto ids = filter_traits<Filt>::VarIds;
-            constexpr auto varPos = invert<NumVars>(make_order<Atoms>(S));
             size_t bound = 0;
             for (int id : ids)
                 bound = std::max(
-                    bound, static_cast<size_t>(varPos[id] + 1));
+                    bound, static_cast<size_t>(VarPositions[id] + 1));
             return bound;
         }
     }
 
-    template <size_t S>
     auto make_filter_test() const {
         return
             [this]<size_t BoundVars>(const std::array<V, NumVars> &row) {
                     return [&]<size_t... Fs>(std::index_sequence<Fs...>) {
                         return ([&] {
-                            if constexpr (filter_bound<S, Fs>() == BoundVars) {
-                                constexpr auto varPositions =
-                                    invert<NumVars>(make_order<Atoms>(S));
-                                return filter_check<Fs>(row, varPositions);
+                            if constexpr (filter_bound<Fs>() == BoundVars) {
+                                return filter_check<Fs>(row);
                             } else {
                                 return true;
                             }
@@ -594,16 +651,28 @@ struct QueryPlanner {
             return;
         }
 
+        constexpr size_t sourceArity = atom_arities<Atoms>()[S];
+        constexpr auto sourcePerm = atom_reindex_perm<S>();
+        std::vector<std::array<V, sourceArity>> reindexed_source;
+        std::span<const std::array<V, sourceArity>> source_rows = src;
+        if constexpr (!is_identity_perm(sourcePerm)) {
+            reindexed_source = lftj::reindex_rows(
+                std::vector<std::array<V, sourceArity>>(src.begin(), src.end()),
+                sourcePerm);
+            source_rows = reindexed_source;
+        }
+
         auto spans = [&]<size_t... Is>(std::index_sequence<Is...>) {
-            return std::make_tuple(atom_spans<S, Is>(src)...);
+            return std::make_tuple(
+                atom_spans<S, Is>(src, source_rows)...);
         }(std::make_index_sequence<NumAtoms>{});
         auto iters = [&]<size_t... Is>(std::index_sequence<Is...>) {
             return std::make_tuple(
                 make_query_iter<S, Is>(std::get<Is>(spans))...);
         }(std::make_index_sequence<NumAtoms>{});
 
-        lftj::triejoin<V, NumVars, atom_var_table<S>()>(
-            iters, emit, make_filter_test<S>());
+        lftj::triejoin<V, NumVars, atom_var_table()>(
+            iters, emit, make_filter_test());
     }
 
     // Depth-first LFTJ over all body atoms, reindexed to the source binding
@@ -615,54 +684,10 @@ struct QueryPlanner {
             return;
         }
 
-        constexpr size_t flushRows = size_t{1} << 16;
-        auto batches = [&]<size_t... Hs>(std::index_sequence<Hs...>) {
-            return std::make_tuple(
-                std::vector<
-                    std::array<V, atom_traits<HeadAt<Hs>>::Arity>>{}...);
-        }(std::make_index_sequence<NumHeads>{});
-        for_indices<NumHeads>(
-            [&]<size_t H>() { std::get<H>(batches).reserve(flushRows); });
-
-        auto flush_head = [&]<size_t H>() {
-            auto &b = std::get<H>(batches);
-            if (b.empty())
-                return;
-            constexpr size_t headArity = atom_traits<HeadAt<H>>::Arity;
-            constexpr auto varPlan = invert<NumVars>(make_order<Atoms>(S));
-            constexpr auto headPositions =
-                project<headArity>(varPlan, atom_traits<HeadAt<H>>::VarIdsValue);
-
-            using ResultTuple = std::array<V, headArity>;
-            using ResultRelation = df::Relation<ResultTuple>;
-
-            if constexpr (is_identity_prefix(headPositions)) {
-                b.erase(std::unique(b.begin(), b.end()), b.end());
-
-                head_pred<H>()->insert(
-                    ResultRelation::from_sorted_unique_vec(std::move(b)));
-            } else {
-                head_pred<H>()->insert(ResultRelation::from_vec(std::move(b)));
-            }
-
-            b.clear();
-            b.reserve(flushRows);
-        };
-
-        for_each_match<S>(src, [&](const std::array<V, NumVars> &row) {
-            for_indices<NumHeads>([&]<size_t H>() {
-                constexpr size_t ha = atom_traits<HeadAt<H>>::Arity;
-                constexpr auto vp = invert<NumVars>(make_order<Atoms>(S));
-                constexpr auto hpos =
-                    project<ha>(vp, atom_traits<HeadAt<H>>::VarIdsValue);
-                auto &b = std::get<H>(batches);
-                b.push_back(project<ha>(row, hpos));
-                if (b.size() >= flushRows)
-                    flush_head.template operator()<H>();
-            });
-        });
-        for_indices<NumHeads>(
-            [&]<size_t H>() { flush_head.template operator()<H>(); });
+        HeadBatches batches{};
+        HeadEmit emit{this, &batches};
+        for_each_match<S>(src, emit);
+        for_indices<NumHeads>([&]<size_t H>() { emit.template flush<H>(); });
     }
 
     template <size_t S> void do_source() const {
@@ -682,8 +707,7 @@ struct QueryPlanner {
     }
 
     template <size_t F>
-    bool filter_check(const std::array<V, NumVars> &tuple,
-                      const std::array<int, NumVars> &var_positions) const {
+    bool filter_check(const std::array<V, NumVars> &tuple) const {
         using Filt = std::tuple_element_t<F, Filters>;
         if constexpr (IsAggregateFilterV<Filt>) {
             return true;
@@ -691,18 +715,18 @@ struct QueryPlanner {
             constexpr auto ids = filter_traits<Filt>::VarIds;
             return [&]<size_t... Is>(std::index_sequence<Is...>) {
                 return std::get<F>(filters).func(
-                    tuple[var_positions[ids[Is]]]...);
+                    tuple[VarPositions[ids[Is]]]...);
             }(std::make_index_sequence<ids.size()>{});
         } else if constexpr (IsNegated<Filt>::value) {
             constexpr auto ids = filter_traits<Filt>::VarIds;
             std::array<V, ids.size()> key;
             for (size_t i = 0; i < ids.size(); i++)
-                key[i] = tuple[var_positions[ids[i]]];
+                key[i] = tuple[VarPositions[ids[i]]];
             return !std::get<F>(filters).pred->stable_contains(key);
         } else if constexpr (IsMemberV<Filt> || IsNonMemberV<Filt>) {
             constexpr auto ids = filter_traits<Filt>::VarIds;
             const auto &filt = std::get<F>(filters);
-            const V &value = tuple[var_positions[ids[0]]];
+            const V &value = tuple[VarPositions[ids[0]]];
             bool found = false;
             for (const auto &candidate : filt.values) {
                 if (value == static_cast<V>(candidate)) {
@@ -715,11 +739,11 @@ struct QueryPlanner {
             constexpr auto ids = filter_traits<Filt>::VarIds;
             if constexpr (ids.size() == 2) {
                 return cmp_apply<filter_traits<Filt>::Operation>(
-                    tuple[var_positions[ids[0]]],
-                    tuple[var_positions[ids[1]]]);
+                    tuple[VarPositions[ids[0]]],
+                    tuple[VarPositions[ids[1]]]);
             } else {
                 return cmp_apply<filter_traits<Filt>::Operation>(
-                    tuple[var_positions[ids[0]]],
+                    tuple[VarPositions[ids[0]]],
                     static_cast<V>(std::get<F>(filters).b));
             }
         }
@@ -737,11 +761,11 @@ struct QueryPlanner {
                                   AggregateArrayHash<V, numGroups>>{};
     }
 
-    template <size_t S, typename Groups>
+    template <typename Groups>
     void collect_agg_row(const std::array<V, NumVars> &tuple,
                              Groups &groups) const {
         constexpr size_t numGroups = Aggregate::GroupVarIds.size();
-        constexpr auto varPositions = invert<NumVars>(make_order<Atoms>(S));
+        constexpr auto varPositions = VarPositions;
 
         typename Groups::key_type key{};
         for (size_t i = 0; i < numGroups; i++)
@@ -825,7 +849,7 @@ struct QueryPlanner {
             for_each_match<S>(
                 std::span<const std::array<V, sourceArity>>(batch.elements),
                 [&](const std::array<V, NumVars> &row) {
-                    collect_agg_row<S>(row, groups);
+                    collect_agg_row(row, groups);
                 });
         }
 

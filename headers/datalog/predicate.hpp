@@ -344,7 +344,7 @@ class Datalog {
             for_indices<numAtoms>([&]<size_t I>() {
                 if constexpr (I != S) {
                     constexpr auto perm =
-                        Planner::template atom_reindex_perm<S, I>();
+                        Planner::template atom_reindex_perm<I>();
                     if constexpr (!is_identity_perm(perm)) {
                         auto *base = std::get<I>(p.atoms).pred;
                         p.index_batches[S][I] =
