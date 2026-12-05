@@ -634,10 +634,13 @@ struct QueryPlanner {
     static auto make_query_iter(
         const std::vector<
             std::span<const std::array<V, atom_arities<Atoms>()[I]>>> &spans) {
+        using Iter = lftj::Cursor<V, atom_arities<Atoms>()[I]>;
         if constexpr (I == S) {
-            return lftj::TrieIterator<V, atom_arities<Atoms>()[I]>(spans.front());
+            return Iter(lftj::TrieIterator<V, atom_arities<Atoms>()[I]>(
+                spans.front()));
         } else {
-            return lftj::MergedTrieIterator<V, atom_arities<Atoms>()[I]>(spans);
+            return Iter(lftj::MergedTrieIterator<V, atom_arities<Atoms>()[I]>(
+                spans));
         }
     }
 

@@ -8,6 +8,7 @@
 #include <span>
 #include <tuple>
 #include <utility>
+#include <variant>
 #include <vector>
 
 namespace df::datalog::lftj {
@@ -268,6 +269,57 @@ reindex_rows(const std::vector<std::array<V, N>> &rows,
     return out;
 }
 
+template <typename V, size_t N>
+class Cursor {
+  public:
+    explicit Cursor(TrieIterator<V, N> iterator)
+        : impl(std::move(iterator)) {}
+
+    explicit Cursor(MergedTrieIterator<V, N> iterator)
+        : impl(std::move(iterator)) {}
+
+    __attribute__((always_inline)) bool at_end() const {
+        return std::visit([](const auto &iterator) {
+            return iterator.at_end();
+        }, impl);
+    }
+
+    __attribute__((always_inline)) const V &key() const {
+        return std::visit([](const auto &iterator) -> const V & {
+            return iterator.key();
+        }, impl);
+    }
+
+    __attribute__((always_inline)) const V *current() const {
+        return std::visit([](const auto &iterator) -> const V * {
+            return iterator.at_end() ? nullptr : &iterator.key();
+        }, impl);
+    }
+
+    __attribute__((always_inline)) void next() {
+        std::visit([](auto &iterator) { iterator.next(); }, impl);
+    }
+
+    __attribute__((always_inline)) void seek(const V &target) {
+        std::visit([&](auto &iterator) { iterator.seek(target); }, impl);
+    }
+
+    __attribute__((always_inline)) void open() {
+        std::visit([](auto &iterator) { iterator.open(); }, impl);
+    }
+
+    __attribute__((always_inline)) void up() {
+        std::visit([](auto &iterator) { iterator.up(); }, impl);
+    }
+
+    __attribute__((always_inline)) void rewind() {
+        std::visit([](auto &iterator) { iterator.rewind(); }, impl);
+    }
+
+  private:
+    std::variant<TrieIterator<V, N>, MergedTrieIterator<V, N>> impl;
+};
+
 // `AtomVars[atom][col]` is the join variable bound by that column of that atom,
 // ascending across columns.
 template <auto AtomVars, size_t Var> constexpr size_t count_binders() {
@@ -323,18 +375,24 @@ void bind_var(Tries &tries, std::array<V, NumVars> &assignment,
             // sub-range so a cursor consumed by a previous sibling branch at
             // the parent level doesn't miss valid matches.
             (std::get<Bs>(tries).rewind(), ...);
-            while (!(std::get<Bs>(tries).at_end() || ...)) {
-                // Leapfrog: everyone must reach the highest key on offer, so
-                // seek the laggards up to it
-                const std::array<V, sizeof...(Bs)> keys{
-                    std::get<Bs>(tries).key()...};
-                const V high = *std::max_element(keys.begin(), keys.end());
+            while (true) {
+                const std::array<const V *, sizeof...(Bs)> keys{
+                    std::get<Bs>(tries).current()...};
+                const bool ended =
+                    std::any_of(keys.begin(), keys.end(),
+                                [](const V *key) { return key == nullptr; });
+                if (ended)
+                    break;
+                const V *high = keys[0];
+                for (size_t i = 1; i < keys.size(); ++i)
+                    if (*high < *keys[i])
+                        high = keys[i];
                 if (std::any_of(keys.begin(), keys.end(),
-                                [&](const V &k) { return k != high; })) {
-                    (std::get<Bs>(tries).seek(high), ...);
+                                [&](const V *key) { return *key != *high; })) {
+                    (std::get<Bs>(tries).seek(*high), ...);
                     continue;
                 }
-                assignment[LevelToVar[Var]] = high;
+                assignment[LevelToVar[Var]] = *high;
                 if (keep.template operator()<Var + 1>(assignment)) {
                     (std::get<Bs>(tries).open(), ...);
                     bind_var<V, NumVars, LevelToVar, Levels, Var + 1>(tries, assignment, emit,
