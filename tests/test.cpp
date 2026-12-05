@@ -14,6 +14,8 @@
 #include <variant>
 #include <vector>
 
+namespace df::datalog {
+
 template <class T, std::size_t N>
 using Row = std::array<T, N>;
 
@@ -64,6 +66,41 @@ auto sorted(V v) {
 struct Var {
     int id;
 };
+
+template <std::size_t N>
+struct VarsPack {
+    std::array<Var, N> vars;
+
+    constexpr VarsPack() : vars{} {
+        for (std::size_t i = 0; i < N; ++i) {
+            vars[i] = Var{static_cast<int>(i)};
+        }
+    }
+
+    template <std::size_t I>
+    constexpr const Var& get() const noexcept {
+        return vars[I];
+    }
+};
+
+template <std::size_t N>
+inline constexpr VarsPack<N> VarsV{};
+
+} // namespace df::datalog
+
+namespace std {
+
+template <std::size_t N>
+struct tuple_size<df::datalog::VarsPack<N>> : integral_constant<size_t, N> {};
+
+template <std::size_t I, std::size_t N>
+struct tuple_element<I, df::datalog::VarsPack<N>> {
+    using type = df::datalog::Var;
+};
+
+} // namespace std
+
+namespace df::datalog {
 
 template <class T>
 using Term = std::variant<Var, T>;
@@ -254,6 +291,10 @@ template <class T>
 struct Datalog {
     std::vector<Rule<T>> rules;
 
+    void add_rule(Rule<T> r) {
+        rules.push_back(std::move(r));
+    }
+
     void solve() {
         for (bool ch = true; ch;) {
             ch = false;
@@ -307,43 +348,30 @@ struct Predicate {
     }
 };
 
-template <class T>
-struct Chain {
-    Datalog<T>& dl;
-    Rule<T> rule;
-
-    template <class Item>
-    static BodyItem<T> to_body_item(Item&& item) {
-        using Decayed = std::decay_t<Item>;
-        if constexpr (std::is_same_v<Decayed, PosAtom<T>> ||
-                      std::is_same_v<Decayed, NegAtom<T>> ||
-                      std::is_same_v<Decayed, BinOp<T>> ||
-                      std::is_same_v<Decayed, LambdaGuard<T>>) {
-            return std::forward<Item>(item);
+template <class T, class Next>
+void append_body_item(std::vector<BodyItem<T>>& body, Next next) {
+    if constexpr (requires { next.pred; next.terms; next.neg; }) {
+        AtomSpec<T> spec{next.pred.view(), std::vector<Term<T>>(next.terms.begin(), next.terms.end())};
+        if (next.neg) {
+            body.push_back(NegAtom<T>{std::move(spec)});
         } else {
-            return BodyItem<T>(std::forward<Item>(item));
+            body.push_back(PosAtom<T>{std::move(spec)});
         }
+    } else if constexpr (std::is_same_v<std::decay_t<Next>, PosAtom<T>> ||
+                         std::is_same_v<std::decay_t<Next>, NegAtom<T>> ||
+                         std::is_same_v<std::decay_t<Next>, BinOp<T>> ||
+                         std::is_same_v<std::decay_t<Next>, LambdaGuard<T>>) {
+        body.push_back(std::move(next));
+    } else {
+        body.push_back(BodyItem<T>(std::move(next)));
     }
+}
 
-    template <class Next>
-    Chain<T>& operator,(Next next) {
-        if constexpr (requires { next.pred; next.terms; next.neg; }) {
-            AtomSpec<T> spec{next.pred.view(), std::vector<Term<T>>(next.terms.begin(), next.terms.end())};
-            if (next.neg) {
-                rule.body.push_back(NegAtom<T>{std::move(spec)});
-            } else {
-                rule.body.push_back(PosAtom<T>{std::move(spec)});
-            }
-        } else {
-            rule.body.push_back(to_body_item(std::move(next)));
-        }
-        return *this;
-    }
-
-    void commit() {
-        dl.rules.push_back(std::move(rule));
-    }
-};
+template <class T, class Next>
+Rule<T> operator,(Rule<T> r, Next next) {
+    append_body_item<T>(r.body, std::move(next));
+    return r;
+}
 
 template <class T, std::size_t N>
 struct Atom {
@@ -355,26 +383,37 @@ struct Atom {
     Atom operator!() const { return {pred, terms, !neg}; }
 
     template <class First>
-    Chain<T> operator<=(First first) {
-        Chain<T> c{
-            pred.dl,
-            Rule<T>{AtomSpec<T>{pred.view(), std::vector<Term<T>>(terms.begin(), terms.end())}, {}}};
-        return (c, std::move(first));
+    Rule<T> operator<=(First first) {
+        Rule<T> r{AtomSpec<T>{pred.view(), std::vector<Term<T>>(terms.begin(), terms.end())}, {}};
+        append_body_item<T>(r.body, std::move(first));
+        return r;
     }
 };
 
-#define DL_RULE_VARS_1(a) Var a{0};
-#define DL_RULE_VARS_2(a, b) Var a{0}, b{1};
-#define DL_RULE_VARS_3(a, b, c) Var a{0}, b{1}, c{2};
-#define DL_RULE_VARS_4(a, b, c, d) Var a{0}, b{1}, c{2}, d{3};
-#define DL_RULE_VARS_5(a, b, c, d, e) Var a{0}, b{1}, c{2}, d{3}, e{4};
-#define DL_RULE_VARS_6(a, b, c, d, e, f) Var a{0}, b{1}, c{2}, d{3}, e{4}, f{5};
-#define DL_RULE_GET_MACRO(_1, _2, _3, _4, _5, _6, NAME, ...) NAME
-#define DL_RULE_VARS(...) \
-    DL_RULE_GET_MACRO(__VA_ARGS__, DL_RULE_VARS_6, DL_RULE_VARS_5, DL_RULE_VARS_4, DL_RULE_VARS_3, DL_RULE_VARS_2, DL_RULE_VARS_1)(__VA_ARGS__)
+} // namespace df::datalog
 
-#define DL_RULE(dl, vars, expr) \
-    do { DL_RULE_VARS vars (expr).commit(); } while (0)
+#define DT_DL_NARG(...) DT_DL_NARG_IMPL(__VA_ARGS__, DT_DL_RSEQ_N())
+#define DT_DL_NARG_IMPL(...) DT_DL_ARG_N(__VA_ARGS__)
+#define DT_DL_ARG_N(_1, _2, _3, _4, _5, _6, _7, _8, _9, _10, _11, _12, _13,    \
+                    _14, _15, _16, N, ...)                                     \
+    N
+#define DT_DL_RSEQ_N() 16, 15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0
+
+#define DL_VARS(...)                                                           \
+    auto const &[__VA_ARGS__] = ::df::datalog::VarsV<DT_DL_NARG(__VA_ARGS__)>
+
+#define DT_DL_UNPAREN(...) __VA_ARGS__
+#define DT_DL_DECLARE_VARS(...)                                                \
+    auto const &[__VA_ARGS__] =                                                \
+        ::df::datalog::VarsV<DT_DL_NARG(__VA_ARGS__)>
+
+#define RULE(dl, ...) (dl).add_rule((__VA_ARGS__))
+
+#define DL_RULE(dl, vars, ...)                                                 \
+    do {                                                                       \
+        DT_DL_DECLARE_VARS(DT_DL_UNPAREN vars);                                \
+        (dl).add_rule((__VA_ARGS__));                                          \
+    } while (false)
 
 struct Interner {
     std::vector<std::string> table;
@@ -393,6 +432,7 @@ struct Interner {
 };
 
 int main() {
+    using namespace df::datalog;
     using Sym = int;
 
     {
@@ -402,7 +442,7 @@ int main() {
 
         edge.insert(rel<int>({{1, 2}, {2, 3}, {3, 1}, {2, 4}, {4, 5}, {5, 2}}));
 
-        DL_RULE(dl, (x, y, z), (tri(x, y, z) <= edge(x, y), edge(y, z), edge(z, x)));
+        DL_RULE(dl, (x, y, z), tri(x, y, z) <= edge(x, y), edge(y, z), edge(z, x));
         dl.solve();
 
         std::vector<std::array<int, 3>> expected{
@@ -443,20 +483,22 @@ int main() {
         pair_role.insert(rel<Sym>({{10, role_owner}, {10, role_borrow}, {20, role_owner}}));
         access_idx.insert(rel<Sym>({{10, idx_0}, {30, idx_len}}));
 
-        DL_RULE(dl, (e, p),
-                (user_decl(e) <= decl_prov(e, p), NeOp<Sym>(p, sys_sym)));
+        {
+            DL_VARS(e, p);
+            RULE(dl, user_decl(e) <= decl_prov(e, p), NeOp<Sym>(p, sys_sym));
+        }
 
         DL_RULE(dl, (e, r),
-                (safe_owner(e) <= user_decl(e), ptr_role(e, r),
-                 InOp<Sym>(r, {role_owner, role_borrow}),
-                 NotInOp<Sym>(r, {role_mut_borrow}),
-                 !pair_role(e, role_borrow)));
+                safe_owner(e) <= user_decl(e), ptr_role(e, r),
+                InOp<Sym>(r, {role_owner, role_borrow}),
+                NotInOp<Sym>(r, {role_mut_borrow}),
+                !pair_role(e, role_borrow));
 
         DL_RULE(dl, (e, r1, r2),
-                (diff_pair(e) <= pair_role(e, r1), pair_role(e, r2), NeVarOp<Sym>(r1, r2)));
+                diff_pair(e) <= pair_role(e, r1), pair_role(e, r2), NeVarOp<Sym>(r1, r2));
 
         DL_RULE(dl, (e, ix),
-                (dyn_access(e) <= access_idx(e, ix), where_var<Sym>(ix, is_dynamic_index)));
+                dyn_access(e) <= access_idx(e, ix), where_var<Sym>(ix, is_dynamic_index));
 
         dl.solve();
 
@@ -465,7 +507,6 @@ int main() {
         assert(sorted(diff_pair.extract()) == rel<Sym>({{10}}));
         assert(sorted(dyn_access.extract()) == rel<Sym>({{30}}));
     }
-
 
     {
         Datalog<int> dl;
@@ -483,14 +524,11 @@ int main() {
             {10, k_step, hub},
             {hub, k_step, 30},
             {10, k_step, 40},
-            {40, k_step, 50}
+            {40, k_step, 50},
         }));
 
-        DL_RULE(dl, (x, k),
-                (self_tagged(x, k) <= link(x, k, x)));
-
-        DL_RULE(dl, (x, k1, k2, y),
-                (two_hop(x, y) <= link(x, k1, hub), link(hub, k2, y)));
+        DL_RULE(dl, (x, k), self_tagged(x, k) <= link(x, k, x));
+        DL_RULE(dl, (x, k1, k2, y), two_hop(x, y) <= link(x, k1, hub), link(hub, k2, y));
 
         dl.solve();
 
@@ -501,5 +539,3 @@ int main() {
     std::cout << "All assertions passed.\n";
     return 0;
 }
-
-
