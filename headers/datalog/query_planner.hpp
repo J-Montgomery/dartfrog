@@ -443,11 +443,13 @@ struct QueryPlanner {
                 return;
             constexpr size_t headArity = atom_traits<HeadAt<H>>::Arity;
             constexpr auto headIds = atom_traits<HeadAt<H>>::VarIdsValue;
+            constexpr auto headPositions =
+                project<headArity>(QueryPlanner::VarPositions, headIds);
 
             using ResultTuple = std::array<V, headArity>;
             using ResultRelation = df::Relation<ResultTuple>;
 
-            if constexpr (is_identity_prefix(headIds)) {
+            if constexpr (is_identity_prefix(headPositions)) {
                 b.erase(std::unique(b.begin(), b.end()), b.end());
                 self->template head_pred<H>()->insert(
                     ResultRelation::from_sorted_unique_vec(std::move(b)));
