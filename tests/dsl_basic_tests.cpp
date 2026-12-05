@@ -887,3 +887,60 @@ TEST(DslInlineVars, DeclsDontCollide) {
               (std::vector<std::array<int, 2>>{{2, 1}, {3, 2}, {4, 3}}));
 }
 
+TEST(DslBodyFilters, NeConstant) {
+
+    Datalog dl;
+    Predicate<int, 2> edge(dl);
+    Predicate<int, 2> out(dl);
+    edge.insert(rel<int>({{1, 2}, {2, 3}, {3, 4}}));
+
+    DL_RULE(dl, (x, y), out(x, y) <= edge(x, y), x != 2);
+    dl.solve();
+
+    EXPECT_EQ(sorted(out.extract()),
+              (std::vector<std::array<int, 2>>{{1, 2}, {3, 4}}));
+}
+
+TEST(DslBodyFilters, LtConstant) {
+
+    Datalog dl;
+    Predicate<int, 2> edge(dl);
+    Predicate<int, 2> out(dl);
+    edge.insert(rel<int>({{1, 2}, {2, 3}, {3, 4}}));
+
+    DL_RULE(dl, (x, y), out(x, y) <= edge(x, y), y < 3);
+    dl.solve();
+
+    EXPECT_EQ(sorted(out.extract()),
+              (std::vector<std::array<int, 2>>{{1, 2}}));
+}
+
+TEST(DslBodyFilters, EqConstant) {
+
+    Datalog dl;
+    Predicate<int, 2> edge(dl);
+    Predicate<int, 2> out(dl);
+    edge.insert(rel<int>({{1, 2}, {2, 3}, {3, 4}}));
+
+    DL_RULE(dl, (x, y), out(x, y) <= edge(x, y), x == 2);
+    dl.solve();
+
+    EXPECT_EQ(sorted(out.extract()),
+              (std::vector<std::array<int, 2>>{{2, 3}}));
+}
+
+TEST(DslBodyFilters, StringNeConstant) {
+
+    Datalog dl;
+    Predicate<std::string, 2> edge(dl);
+    Predicate<std::string, 2> out(dl);
+    edge.insert(df::Relation<std::array<std::string, 2>>::from_vec(
+        {{"a", "x"}, {"b", "y"}}));
+
+    DL_RULE(dl, (x, y), out(x, y) <= edge(x, y), x != "a");
+    dl.solve();
+
+    EXPECT_EQ(out.extract(),
+              (std::vector<std::array<std::string, 2>>{{"b", "y"}}));
+}
+

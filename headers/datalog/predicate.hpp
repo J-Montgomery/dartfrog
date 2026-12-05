@@ -37,35 +37,19 @@ template <class T> using Env = std::vector<std::optional<T>>;
 template <class T>
 using RowCallback = std::function<void(const T *, std::size_t)>;
 
-enum class OpKind { Eq, Ne, In, NotIn, NeVar };
+enum class SetKind { Member, NonMember };
 
-template <class T> struct BinOp {
-    OpKind kind;
-    int lhs;
+template <class T> struct SetFilter {
+    SetKind kind;
+    int var;
     std::vector<T> set;
-    int rhs_var = -1;
 
     bool check(const Env<T> &env) const {
-        if (lhs < 0 || static_cast<std::size_t>(lhs) >= env.size() ||
-            !env[lhs])
+        if (var < 0 || static_cast<std::size_t>(var) >= env.size() || !env[var])
             return false;
-        const T &a = *env[lhs];
-        switch (kind) {
-        case OpKind::Eq:
-            return !set.empty() && a == set[0];
-        case OpKind::Ne:
-            return !set.empty() && a != set[0];
-        case OpKind::In:
-            return std::find(set.begin(), set.end(), a) != set.end();
-        case OpKind::NotIn:
-            return std::find(set.begin(), set.end(), a) == set.end();
-        case OpKind::NeVar:
-            if (rhs_var < 0 || static_cast<std::size_t>(rhs_var) >= env.size() ||
-                !env[rhs_var])
-                return false;
-            return a != *env[rhs_var];
-        }
-        return false;
+        const bool found = std::find(set.begin(), set.end(), *env[var]) !=
+                           set.end();
+        return kind == SetKind::Member ? found : !found;
     }
 };
 
@@ -76,32 +60,16 @@ template <class V> constexpr int var_id(const V &v) {
         return v.id;
 }
 
-template <class T> struct EqOp : BinOp<T> {
+template <class T> struct Member : SetFilter<T> {
     template <class V>
-    EqOp(V x, T c) : BinOp<T>{OpKind::Eq, var_id(x), {std::move(c)}, -1} {}
+    Member(V x, std::initializer_list<T> vals)
+        : SetFilter<T>{SetKind::Member, var_id(x), std::vector<T>(vals)} {}
 };
 
-template <class T> struct NeOp : BinOp<T> {
+template <class T> struct NonMember : SetFilter<T> {
     template <class V>
-    NeOp(V x, T c) : BinOp<T>{OpKind::Ne, var_id(x), {std::move(c)}, -1} {}
-};
-
-template <class T> struct InOp : BinOp<T> {
-    template <class V>
-    InOp(V x, std::initializer_list<T> vals)
-        : BinOp<T>{OpKind::In, var_id(x), std::vector<T>(vals), -1} {}
-};
-
-template <class T> struct NotInOp : BinOp<T> {
-    template <class V>
-    NotInOp(V x, std::initializer_list<T> vals)
-        : BinOp<T>{OpKind::NotIn, var_id(x), std::vector<T>(vals), -1} {}
-};
-
-template <class T> struct NeVarOp : BinOp<T> {
-    template <class V, class W>
-    NeVarOp(V x, W y)
-        : BinOp<T>{OpKind::NeVar, var_id(x), {}, var_id(y)} {}
+    NonMember(V x, std::initializer_list<T> vals)
+        : SetFilter<T>{SetKind::NonMember, var_id(x), std::vector<T>(vals)} {}
 };
 
 template <class T> struct LambdaGuard {
@@ -243,6 +211,77 @@ template <int A, int B> auto operator==(Var<A>, Var<B>) {
     return CompareItem{Cmp::Eq, A, B};
 }
 
+template <int IdT, class R> struct TermFilter {
+    static constexpr int Id = IdT;
+    Cmp op;
+    R rhs;
+};
+
+template <class T> struct IsTermFilter : std::false_type {};
+template <int Id, class R>
+struct IsTermFilter<TermFilter<Id, R>> : std::true_type {};
+template <class T>
+inline constexpr bool IsTermFilterV = IsTermFilter<T>::value;
+
+template <int A, class R>
+    requires(!IsVarV<std::remove_cvref_t<R>>)
+auto operator<(Var<A>, const R &rhs) {
+    return TermFilter<A, std::decay_t<decltype(rhs)>>{Cmp::Lt, rhs};
+}
+template <int A, class R>
+    requires(!IsVarV<std::remove_cvref_t<R>>)
+auto operator<=(Var<A>, const R &rhs) {
+    return TermFilter<A, std::decay_t<decltype(rhs)>>{Cmp::Le, rhs};
+}
+template <int A, class R>
+    requires(!IsVarV<std::remove_cvref_t<R>>)
+auto operator>(Var<A>, const R &rhs) {
+    return TermFilter<A, std::decay_t<decltype(rhs)>>{Cmp::Gt, rhs};
+}
+template <int A, class R>
+    requires(!IsVarV<std::remove_cvref_t<R>>)
+auto operator>=(Var<A>, const R &rhs) {
+    return TermFilter<A, std::decay_t<decltype(rhs)>>{Cmp::Ge, rhs};
+}
+template <int A, class R>
+    requires(!IsVarV<std::remove_cvref_t<R>>)
+auto operator!=(Var<A>, const R &rhs) {
+    return TermFilter<A, std::decay_t<decltype(rhs)>>{Cmp::Ne, rhs};
+}
+template <int A, class R>
+    requires(!IsVarV<std::remove_cvref_t<R>>)
+auto operator==(Var<A>, const R &rhs) {
+    return TermFilter<A, std::decay_t<decltype(rhs)>>{Cmp::Eq, rhs};
+}
+
+template <class T> struct ConstCmpItem {
+    Cmp op;
+    int var;
+    T value;
+
+    bool check(const Env<T> &env) const {
+        if (var < 0 || static_cast<std::size_t>(var) >= env.size() ||
+            !env[var])
+            return false;
+        const T &a = *env[var];
+        switch (op) {
+        case Cmp::Lt:
+            return a < value;
+        case Cmp::Le:
+            return a <= value;
+        case Cmp::Gt:
+            return a > value;
+        case Cmp::Ge:
+            return a >= value;
+        case Cmp::Ne:
+            return a != value;
+        case Cmp::Eq:
+            return a == value;
+        }
+        return false;
+    }
+};
+
 template <class T> struct PredView {
     void *obj = nullptr;
     std::size_t arity = 0;
@@ -277,8 +316,8 @@ template <class T> struct AggregateSpec {
 
 template <class T>
 using BodyItem =
-    std::variant<PosAtom<T>, NegAtom<T>, BinOp<T>, LambdaGuard<T>, ExprGuard<T>,
-                 CompareItem>;
+    std::variant<PosAtom<T>, NegAtom<T>, SetFilter<T>, LambdaGuard<T>, ExprGuard<T>,
+                 CompareItem, ConstCmpItem<T>>;
 
 template <class T> struct Rule {
     std::vector<AtomSpec<T>> heads;
@@ -413,9 +452,9 @@ void append_rule_item(Rule<T> &rule, Next next) {
     using N = std::remove_cvref_t<Next>;
     static_assert(IsAtom<N>::value || IsAggregateFilter<N>::value ||
                       IsExpressionFilter<N>::value ||
-                      std::is_base_of_v<BinOp<T>, N> ||
+                      std::is_base_of_v<SetFilter<T>, N> ||
                       std::is_same_v<N, LambdaGuard<T>> ||
-                      std::is_same_v<N, CompareItem>,
+                      std::is_same_v<N, CompareItem> || IsTermFilterV<N>,
                   "unsupported rule body item");
     if constexpr (IsAtom<N>::value) {
         static_assert(std::is_same_v<typename N::value_type, T>);
@@ -427,8 +466,11 @@ void append_rule_item(Rule<T> &rule, Next next) {
         rule.aggregate = make_aggregate<T>(std::move(next));
     } else if constexpr (IsExpressionFilter<N>::value) {
         rule.body.push_back(make_expr_guard<T>(std::move(next)));
-    } else if constexpr (std::is_base_of_v<BinOp<T>, N>) {
-        rule.body.push_back(BinOp<T>(std::move(next)));
+    } else if constexpr (std::is_base_of_v<SetFilter<T>, N>) {
+        rule.body.push_back(SetFilter<T>(std::move(next)));
+    } else if constexpr (IsTermFilterV<N>) {
+        rule.body.push_back(ConstCmpItem<T>{next.op, N::Id,
+                                            static_cast<T>(next.rhs)});
     } else {
         rule.body.push_back(std::move(next));
     }
@@ -997,9 +1039,8 @@ bool item_is_ready(const BodyItem<T> &item, const std::vector<char> &bound) {
                         if (!var_is_bound(var->id, bound))
                             return false;
                 return true;
-            } else if constexpr (std::is_same_v<E, BinOp<T>>) {
-                return var_is_bound(entry.lhs, bound) &&
-                       var_is_bound(entry.rhs_var, bound);
+            } else if constexpr (std::is_same_v<E, SetFilter<T>>) {
+                return var_is_bound(entry.var, bound);
             } else if constexpr (std::is_same_v<E, LambdaGuard<T>>) {
                 return var_is_bound(entry.var, bound);
             } else if constexpr (std::is_same_v<E, ExprGuard<T>>) {
@@ -1010,6 +1051,8 @@ bool item_is_ready(const BodyItem<T> &item, const std::vector<char> &bound) {
             } else if constexpr (std::is_same_v<E, CompareItem>) {
                 return var_is_bound(entry.a, bound) &&
                        var_is_bound(entry.b, bound);
+            } else if constexpr (std::is_same_v<E, ConstCmpItem<T>>) {
+                return var_is_bound(entry.var, bound);
             }
             return false;
         },
@@ -1108,9 +1151,8 @@ template <class T> std::size_t compute_num_vars(const Rule<T> &rule) {
                 if constexpr (std::is_same_v<E, PosAtom<T>> ||
                               std::is_same_v<E, NegAtom<T>>) {
                     note_term_vars(entry.spec, max_var);
-                } else if constexpr (std::is_same_v<E, BinOp<T>>) {
-                    max_var = std::max(max_var, entry.lhs);
-                    max_var = std::max(max_var, entry.rhs_var);
+                } else if constexpr (std::is_same_v<E, SetFilter<T>>) {
+                    max_var = std::max(max_var, entry.var);
                 } else if constexpr (std::is_same_v<E, LambdaGuard<T>>) {
                     max_var = std::max(max_var, entry.var);
                 } else if constexpr (std::is_same_v<E, ExprGuard<T>>) {
@@ -1119,6 +1161,8 @@ template <class T> std::size_t compute_num_vars(const Rule<T> &rule) {
                 } else if constexpr (std::is_same_v<E, CompareItem>) {
                     max_var = std::max(max_var, entry.a);
                     max_var = std::max(max_var, entry.b);
+                } else if constexpr (std::is_same_v<E, ConstCmpItem<T>>) {
+                    max_var = std::max(max_var, entry.var);
                 }
             },
             item);
