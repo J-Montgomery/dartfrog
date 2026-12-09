@@ -1,56 +1,17 @@
-# Dartfrog
-----
-
-[Datafrog](https://github.com/rust-lang/datafrog) with a few more warts
-
+# Dartfrog: C++ Logic Programming DSL
 ## What Is It?
 
-This header-only library is a port and expansion of the Datafrog crate to C++
+Dartfrog is a header-only library implementing Datalog as a compile-time DSL for C++, loosely inspired by the [Datafrog](https://github.com/rust-lang/datafrog) and [Ascent](https://github.com/s-arash/ascent) crates.
 
-- `#include <dartfrog.hpp>` - Datafrog-equivalent APIs
-- `#include <datalog.hpp>` - A Datalog inspired, compile-time DSL
-
-## Building
-
-```bash
-cmake -G "Unix Makefiles" -B bin
-cmake --build bin
-ctest --test-dir bin
-```
-
-## Syntax Examples
+## Examples
 
 ### Dartfrog
 
-Transitive Closure
-
-```cpp
-#include <dartfrog.hpp>
-
-auto [iter1, edge] = Iteration{}.variable<std::pair<int, int>>();
-auto [iter, path] = std::move(iter1).variable<std::pair<int, int>>();
-
-edge->insert(Relation<std::pair<int, int>>::from_vec({{1, 2}, {2, 3}}));
-
-while (iter.changed()) {
-    path->from_join(*edge, *edge, *path,
-                    [](int x, int z, int _) { return std::pair{x, z}; });
-}
-
-auto result = std::move(*path).complete();
-```
-
-### Dartfrog DSL
-
-Transitive Closure
+Transitive closure
 
 ```cpp
 #include <datalog.hpp>
 
-
-auto x = Var<0>();
-auto y = Var<1>();
-auto z = Var<2>();
 
 Datalog dl;
 Predicate<int, 2> Edge(dl), Path(dl);
@@ -58,12 +19,70 @@ Predicate<int, 2> Edge(dl), Path(dl);
 std::vector<std::array<int, 2>> edges = {{1, 2}, {2, 3}};
 Edge.insert(rel<int>(edges));
 
-dl.add_rule(Path(x, y) <= Edge(x, y));
-dl.add_rule(Path(x, z) <= Path(x, y), Edge(y, z));
+DL_RULE(dl, (x, y, z), path(x, y) <= edge(x, y));
+DL_RULE(dl, (x, y, z), path(x, z) <= path(x, y), edge(y, z));
 dl.solve();
 
 auto result = Path.extract();
 ```
+
+
+Compute sales data
+
+```
+Datalog dl;
+Predicate<int, 2> sales(dl), total_sales(dl);
+
+sales.insert(rel<int>(sales_data));
+
+DL_RULE(dl, (group, value, total),
+    total_sales(group, total) <=
+        sales(group, value),
+        value >= 10,
+        group_by<total, value, group>([](std::span<const int> values) {
+            return std::accumulate(values.begin(), values.end(), 0);
+        }
+));
+
+dl.solve();
+auto sales = total_sales.extract();
+```
+
+
+
+Compute access controls:
+
+```
+Datalog dl;
+Predicate <std::string, 2> user_role(dl), role_perm(dl), resource_type(dl);
+Predicate<std::string, 3> can_write_doc(dl);
+
+
+// insert data
+
+DL_RULE(dl, (user, role, perm, resource, rtype),
+            can_write_doc(user, perm, resource) <=
+                user_role(user, role),
+                role_perm(role, perm),
+                resource_type(resource, rtype),
+                perm == "write",
+                rtype == "doc");
+
+dl.solve();
+auto writers = can_write_doc.extract();
+```
+
+
+
+## Build it
+
+```bash
+cmake -G "Unix Makefiles" -B bin
+cmake --build bin
+ctest --test-dir bin
+```
+
+
 
 ### Translating Datalog into Dartfrog DSL
 
@@ -83,14 +102,22 @@ You'll also need to declare variables, which can be done with the `DL_VARS()` ma
 DL_VARS(VAR1, VAR2);
 ```
 
-which is syntactic sugar for the equivalent:
+Or using an inline declaration like
+
+```
+DL_RULE(dl, (VAR1, VAR2), foo(VAR1, VAR2) <= bar(VAR1, VAR2), VAR1 < 3);
+```
+
+Both of these are syntactic sugar for the manual equivalent:
 
 ```cpp
 Var<0> VAR1;
 Var<1> VAR2;
 ```
 
-Note an important difference between variables in Dartfrog and standard Datalog. Datalog variables are placeholder names unified during computation and isolated to each rule. Each Dartfrog variable is a named wrapper over a column index. Each Dartfrog variable projects the indexed columns from the body atoms into the result tuple. Dartfrog variables are lexically scoped, meaning you can enclose rules in a block scope `{ ... }` with a new `DL_VARS()` to rename or reset indices for individual rules.
+Note that Dartfrog relaxes some of the lexical scoping of standard Datalog. Datalog variables are placeholder names unified during computation and isolated to each rule. This is also true of Dartfrog variables declared inline, but the other two declaration styles have block scoping.
+
+Each Dartfrog variable is a named wrapper over a column index and can be reused between expressions. Variable use projects the indexed columns from the body atoms into the result tuple. 
 
 For now we'll declare our predicates by specifying their data type and arity.
 
@@ -103,7 +130,7 @@ Predicate<int, 1> bar(dl);  /* bar/1  */
 Next we can write our rule using our predicates and our variables
 
 ```cpp
-RULE(dl, head(VAR1, VAR2) <= foo(VAR1), bar(VAR2));
+DL_RULE(dl, (VAR1, VAR2), head(VAR1, VAR2) <= foo(VAR1), bar(VAR2));
 ```
 
 And now we can solve this to fixpoint:
@@ -140,13 +167,23 @@ If our rule was an equi-join instead like `head(VAR1, VAR2, VAR3) :- foo(VAR1, V
 Negation is handled by applying the `!` operator on the relevant atom.
 
 ```cpp
-RULE(dl, head(VAR1, VAR2) <= foo(VAR1), !bar(VAR2));
+DL_RULE(dl, (VAR1, VAR2), head(VAR1, VAR2) <= foo(VAR1), !bar(VAR2));
 ```
 
 You can use filter expressions as well:
 
 ```cpp
-RULE(dl, head(VAR1, VAR2) <=
+DL_RULE(dl, (VAR1, VAR2),
+        	head(VAR1, VAR2) <=
+                foo(VAR1),
+                bar(VAR2),
+     			VAR2 > 1
+)
+    
+// Or if you need a more complicated filter
+    
+DL_RULE(dl, (VAR1, VAR2),
+     	head(VAR1, VAR2) <=
                 foo(VAR1),
                 bar(VAR2),
                 where<VAR2>([](int var2) {
@@ -157,13 +194,27 @@ RULE(dl, head(VAR1, VAR2) <=
 and one aggregate per rule:
 
 ```cpp
-RULE(dl, head(VAR1, VAR2) <=
+DL_RULE(dl, (VAR1, VAR2),
+        	head(VAR1, VAR2) <=
                 foo(VAR1),
                 bar(VAR2),
-                where<VAR2>([](int var2) {
-                    return var2 > 1;
-                }),
+                VAR2 > 1,
                 group_by<VAR1>([](std::span<const int> values) {
                     return std::accumulate(values.begin(), values.end(), 0);
                 }))
 ```
+
+
+
+## Performance
+
+>  [!NOTE]
+>
+> Measurement graphs pending
+
+Dartfrog is extremely fast. Faster than Souffle in most cases, and competitive with or exceeding Ascent in benchmarks, using less memory.
+
+Dartfrog is also an unintentional compiler stress test because it does query planning at compile time. Expect large dartfrog programs (i.e. hundreds of rules) to take several minutes to compile.
+
+
+
